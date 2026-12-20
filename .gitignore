@@ -1,0 +1,8 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+tests/_batch_results.json
+tests/_batch_sheet.py
+tests/_retry_failed.py

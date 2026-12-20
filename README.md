@@ -1,0 +1,72 @@
+# Social Metrics API
+
+API local nhận URL Facebook, TikTok, Instagram hoặc Threads, tự nhận diện nền tảng, rồi trả về nội dung bài cùng số react, comment và share.
+
+Local chạy tại `http://127.0.0.1:8000`. Khi deploy, app lắng nghe `0.0.0.0` và cổng `PORT`.
+
+## Cài đặt
+
+```powershell
+cd "D:\Tổng hợp Tool\SocialAPI"
+python -m pip install -r requirements.txt
+copy .env.example .env
+```
+
+Mở file `.env` và điền:
+
+- `API_KEY`: khóa bí mật để gọi API
+- `FACEBOOK_COOKIE`: cookie tài khoản Facebook của bạn, cần điền để lấy react/comment/share
+- `INSTAGRAM_COOKIE`: cookie tài khoản Instagram của bạn, nên điền nếu bài bị bắt đăng nhập
+- `TIKTOK_COOKIE`: tùy chọn
+- `THREADS_COOKIE`: tùy chọn, chỉ cần nếu Threads bắt đăng nhập
+- `LINKEDIN_COOKIE`: tùy chọn, chỉ cần nếu LinkedIn bắt đăng nhập
+
+Nếu bạn đã có cookie Facebook trong tool tải ảnh, có thể dán cùng giá trị đó vào `FACEBOOK_COOKIE`.
+
+Không chia sẻ file `.env`. Dùng cookie để gửi request tự động có thể làm nick bị khóa.
+
+## Chạy API
+
+```powershell
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+Kiểm tra server:
+
+```powershell
+curl http://127.0.0.1:8000/health
+```
+
+## Gọi lấy số liệu
+
+```powershell
+curl -X POST http://127.0.0.1:8000/v1/posts/metrics `
+  -H "Content-Type: application/json" `
+  -H "X-API-Key: doi-api-key-nay" `
+  -d "{\"url\":\"https://www.tiktok.com/@user/video/123\"}"
+```
+
+Ví dụ response thành công:
+
+```json
+{
+  "ok": true,
+  "platform": "tiktok",
+  "url": "https://www.tiktok.com/@user/video/123",
+  "canonical_url": "https://www.tiktok.com/@user/video/123",
+  "content": "Nội dung bài viết hoặc caption",
+  "metrics": {
+    "reactions": 1200,
+    "comments": 34,
+    "shares": 12
+  }
+}
+```
+
+## Test
+
+```powershell
+python -m pytest tests -q
+```
+
+Test tự động không gọi Facebook, TikTok hay Instagram thật. Sau khi điền cookie, hãy thử tay một link công khai của mỗi nền tảng.
