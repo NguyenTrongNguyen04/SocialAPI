@@ -3,6 +3,7 @@ from urllib.parse import urlsplit
 
 from app.htmlutil import extract_json_blobs, meta_content, nested_count, parse_count, walk
 from app.parsers.common import ParsedPost
+from app.timeutil import to_utc_iso
 
 SHORTCODE_RE = re.compile(r"/(?:p|reel|reels|tv)/([^/?#]+)/?", re.I)
 OG_COUNTS_RE = re.compile(
@@ -109,6 +110,8 @@ def parse_instagram(page: str, url: str) -> ParsedPost:
             result.reactions = reactions
             result.comments = comments
             result.shares = shares
+            result.views = parse_count(node.get("play_count") or node.get("view_count") or node.get("video_view_count"))
+            _fill_instagram_metadata(result, node)
             return result
 
     description = meta_content(page, "og:description")
@@ -127,3 +130,54 @@ def parse_instagram(page: str, url: str) -> ParsedPost:
     if "sorry, this page isn't available" in lowered or "page isn't available" in lowered:
         result.not_found = True
     return result
+
+
+def _fill_instagram_metadata(result: ParsedPost, node: dict) -> None:
+    code = node.get("shortcode") or node.get("code")
+    if isinstance(code, str):
+        result.post_id = code
+        result.identity_tokens.add(code)
+        result.matched = True
+    result.published_at = to_utc_iso(node.get("taken_at") or node.get("taken_at_timestamp"))
+    user = node.get("user") or node.get("owner")
+    if isinstance(user, dict):
+        if user.get("id") is not None:
+            result.author_id = str(user.get("id"))
+        result.author_name = user.get("full_name") or user.get("username")
+        username = user.get("username")
+        if isinstance(username, str) and username:
+            result.author_profile_url = f"https://www.instagram.com/{username}/"
+        avatar = user.get("profile_pic_url")
+        if isinstance(avatar, str) and avatar.startswith("https://"):
+            result.author_avatar_url = avatar
+    carousel = node.get("carousel_media")
+    if isinstance(carousel, list) and carousel:
+        image_count = 0
+        video_count = 0
+        for item in carousel:
+            if not isinstance(item, dict):
+                continue
+            media_type = item.get("media_type")
+            if media_type == 2:
+                video_count += 1
+            elif media_type == 1:
+                image_count += 1
+        result.image_count = image_count
+        if image_count and video_count:
+            result.content_type = "mixed"
+        elif video_count:
+            result.content_type = "video"
+        elif image_count:
+            result.content_type = "carousel" if image_count > 1 else "image"
+        else:
+            result.content_type = "unknown"
+    elif node.get("media_type") == 2 or node.get("is_video") is True:
+        result.content_type = "video"
+        result.image_count = 0
+        result.video_duration_seconds = parse_count(node.get("video_duration"))
+    elif node.get("media_type") == 1:
+        result.content_type = "image"
+        result.image_count = 1
+    elif result.content:
+        result.content_type = "text"
+    result.visibility = "public"

@@ -4,6 +4,7 @@ import re
 
 from app.htmlutil import extract_json_blobs, meta_content, nested_count, parse_count, walk
 from app.parsers.common import ParsedPost
+from app.timeutil import to_utc_iso
 
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 PFBID_RE = re.compile(r"pfbid[A-Za-z0-9]+")
@@ -164,27 +165,50 @@ def parse_facebook(page: str, url: str) -> ParsedPost:
 
     chosen_text = None
     chosen_feedback = None
+    chosen_node = None
     for node, text, feedback_id in stories:
         if _story_matches_url(node, url):
-            chosen_text, chosen_feedback = text, feedback_id
+            chosen_text, chosen_feedback, chosen_node = text, feedback_id, node
             break
     if chosen_text is None:
         normalized_title = _normalize_text(title)
         for node, text, feedback_id in stories:
             snippet = _normalize_text(text)[:40]
             if snippet and snippet in normalized_title:
-                chosen_text, chosen_feedback = text, feedback_id
+                chosen_text, chosen_feedback, chosen_node = text, feedback_id, node
                 break
     if chosen_text is None and stories and not REEL_ID_RE.search(url or ""):
         for node, text, feedback_id in stories:
             if node.get("post_id"):
-                chosen_text, chosen_feedback = text, feedback_id
+                chosen_text, chosen_feedback, chosen_node = text, feedback_id, node
                 break
     if chosen_text is None and stories and not REEL_ID_RE.search(url or "") and not PFBID_RE.search(url or ""):
-        chosen_text, chosen_feedback = stories[0][1], stories[0][2]
+        chosen_text, chosen_feedback, chosen_node = stories[0][1], stories[0][2], stories[0][0]
 
     if chosen_text is not None:
         result.content = chosen_text
+        if isinstance(chosen_node, dict):
+            post_id = chosen_node.get("post_id") or chosen_node.get("id")
+            if post_id is not None:
+                result.post_id = str(post_id)
+                result.identity_tokens.add(str(post_id))
+            for token in PFBID_RE.findall(_story_haystack(chosen_node)):
+                result.identity_tokens.add(token)
+            reel_ids = REEL_ID_RE.findall(_story_haystack(chosen_node))
+            result.identity_tokens.update(reel_ids)
+            result.matched = _story_matches_url(chosen_node, url) or bool(result.identity_tokens)
+            result.published_at = to_utc_iso(chosen_node.get("creation_time") or chosen_node.get("publish_time"))
+            actors = chosen_node.get("actors")
+            actor = actors[0] if isinstance(actors, list) and actors and isinstance(actors[0], dict) else None
+            if actor:
+                if actor.get("id") is not None:
+                    result.author_id = str(actor.get("id"))
+                result.author_name = actor.get("name")
+                profile = actor.get("url") or actor.get("profile_url")
+                if isinstance(profile, str) and profile.startswith("https://"):
+                    result.author_profile_url = profile
+            result.visibility = "public"
+            result.content_type = "unknown"
         if chosen_feedback and chosen_feedback in metrics_by_feedback:
             merged = metrics_by_feedback[chosen_feedback]
             result.reactions = merged.reactions

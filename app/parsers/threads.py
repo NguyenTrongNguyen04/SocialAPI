@@ -3,6 +3,7 @@ from urllib.parse import urlsplit
 
 from app.htmlutil import extract_json_blobs, meta_content, parse_count, walk
 from app.parsers.common import ParsedPost
+from app.timeutil import to_utc_iso
 
 SHORTCODE_RE = re.compile(r"/(?:post|t|share)/([^/?#]+)/?", re.I)
 
@@ -70,6 +71,22 @@ def parse_threads(page: str, url: str) -> ParsedPost:
             result.reactions = reactions
             result.comments = comments
             result.shares = shares
+            result.post_id = str(code)
+            result.identity_tokens.add(str(code))
+            result.matched = True
+            result.published_at = to_utc_iso(node.get("taken_at"))
+            user = node.get("user") if isinstance(node.get("user"), dict) else {}
+            if user.get("id") is not None:
+                result.author_id = str(user.get("id"))
+            result.author_name = user.get("full_name") or user.get("username")
+            username = user.get("username")
+            if isinstance(username, str) and username:
+                result.author_profile_url = f"https://www.threads.com/@{username}"
+            avatar = user.get("profile_pic_url")
+            if isinstance(avatar, str) and avatar.startswith("https://"):
+                result.author_avatar_url = avatar
+            result.content_type = "text" if content else "unknown"
+            result.visibility = "public"
             result.not_found = False
             return result
 

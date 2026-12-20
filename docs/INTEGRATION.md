@@ -1,216 +1,205 @@
 # Social Metrics API — Tài liệu tích hợp
 
-Tài liệu này dành cho hệ thống khác gọi API để lấy nội dung và số liệu tương tác từ link mạng xã hội.
+Tài liệu này dành cho hệ thống quản lý AI Ambassador và các client khác.
 
 ## Base URL
-
-Production:
 
 ```text
 https://socialapi.go.altare.global
 ```
 
-Health check:
-
 ```text
-GET https://socialapi.go.altare.global/health
-```
-
-Response:
-
-```json
-{ "ok": true }
+GET /health
 ```
 
 ## Xác thực
-
-Mọi request lấy số liệu phải gửi header:
 
 ```text
 X-API-Key: <API_KEY>
 Content-Type: application/json
 ```
 
-Không đưa `API_KEY` vào URL, log công khai, hoặc source code phía frontend.
+## Endpoint đồng bộ
 
-## Lấy số liệu bài viết
+Giữ nguyên cho client cũ:
 
 ```text
 POST /v1/posts/metrics
 ```
 
-Request:
-
 ```json
 {
-  "url": "https://www.tiktok.com/@tiktok/video/7106594312292453675"
+  "url": "https://www.tiktok.com/@tiktok/video/7106594312292453675",
+  "max_age_seconds": 3600,
+  "refresh": false
 }
 ```
 
-API tự nhận diện nền tảng từ URL. Client không cần gửi tên nền tảng.
+- `url` bắt buộc.
+- `max_age_seconds` tùy chọn. Mặc định `3600`. Gửi `0` để bỏ qua cache.
+- `refresh: true` bỏ qua cache và lấy mới.
 
-### Nền tảng hỗ trợ
-
-| Platform | Host chấp nhận | Ghi chú |
-|---|---|---|
-| `facebook` | `facebook.com`, `fb.com`, `fb.watch` | Hỗ trợ post, reel, share link |
-| `tiktok` | `tiktok.com` | Hỗ trợ video, photo, link rút gọn `vt.tiktok.com` |
-| `instagram` | `instagram.com`, `instagr.am` | `shares` thường là `null` |
-| `threads` | `threads.com`, `threads.net` | Hỗ trợ `/post/...`, `/t/...`, `/share/...` |
-| `linkedin` | `linkedin.com`, `lnkd.in` | `shares` có thể là `null` |
-
-Chỉ nhận URL `https`.
+Các field cũ vẫn còn: `ok`, `platform`, `url`, `canonical_url`, `content`, `metrics.reactions`, `metrics.comments`, `metrics.shares`.
 
 ## Response thành công
-
-HTTP `200`
 
 ```json
 {
   "ok": true,
-  "platform": "tiktok",
-  "url": "https://www.tiktok.com/@tiktok/video/7106594312292453675",
-  "canonical_url": "https://www.tiktok.com/@tiktok/video/7106594312292453675",
-  "content": "how many frogs did you find?",
+  "platform": "facebook",
+  "url": "https://www.facebook.com/...",
+  "canonical_url": "https://www.facebook.com/...",
+  "post_id": "123",
+  "content": "...",
+  "published_at": "2026-12-16T15:44:20Z",
+  "content_type": "video",
+  "video_duration_seconds": 254,
+  "image_count": null,
+  "visibility": "public",
+  "author": {
+    "id": "...",
+    "name": "...",
+    "profile_url": "...",
+    "avatar_url": "..."
+  },
   "metrics": {
-    "reactions": 99100,
-    "comments": 1277,
-    "shares": 753
+    "reactions": 41,
+    "comments": 7,
+    "shares": 2,
+    "views": null
+  },
+  "meta": {
+    "request_id": "...",
+    "fetched_at": "2026-12-20T11:00:00Z",
+    "served_at": "2026-12-20T11:05:00Z",
+    "cached": true,
+    "cache_age_seconds": 300,
+    "partial": true,
+    "missing_fields": ["metrics.views"]
   }
 }
 ```
 
-### Ý nghĩa field
+### Quy tắc dữ liệu
 
-| Field | Ý nghĩa |
-|---|---|
-| `ok` | `true` nếu lấy được dữ liệu |
-| `platform` | Nền tảng đã nhận diện |
-| `url` | URL client gửi lên, đã chuẩn hóa |
-| `canonical_url` | URL sau redirect |
-| `content` | Nội dung bài hoặc caption |
-| `metrics.reactions` | Facebook: tổng react. TikTok/Instagram/Threads/LinkedIn: like |
-| `metrics.comments` | Số bình luận. Threads: số reply |
-| `metrics.shares` | Số share/repost. Có thể `null` nếu nền tảng không hiện số này |
+- Thiếu hoặc chưa xác minh được thì `null`. Không đổi thành `0`.
+- `0` chỉ khi đọc được giá trị bằng 0.
+- Thời gian là ISO 8601 UTC, ví dụ `2026-12-16T15:44:20Z`.
+- `published_at` chỉ lấy từ metadata bài viết, không lấy từ thời gian request hay cache.
+- `video_duration_seconds` tính bằng giây.
+- `content_type`: `text`, `image`, `carousel`, `video`, `mixed`, `unknown`.
+- `image_count` chỉ đếm ảnh. Thumbnail video không được tính là ảnh.
+- `visibility`: `public`, `private`, `deleted`, `unknown`.
+- Chỉ kết luận `private`/`deleted` khi có bằng chứng của chính bài được yêu cầu.
+- Lỗi mạng, 403/404 chung, trang login, parser lỗi hoặc response rỗng không đủ để kết luận bài đã bị gỡ.
+- `author.avatar_url` chỉ là ảnh đại diện tác giả.
 
-`null` nghĩa là không đọc được số liệu, không phải bằng 0.
+### `ok` và `partial`
 
-## Response lỗi
+- `ok: true` khi đã khớp đúng bài và đọc được nội dung hoặc ít nhất một số liệu.
+- `meta.partial: true` khi còn field chưa xác minh được.
+- `meta.missing_fields` liệt kê các field đó.
+- Field cũ vẫn dùng được như trước. Field mới có thể `null`.
 
-Sai API key: HTTP `401`
+## Đối chiếu đúng bài
+
+- Link share và link rút gọn được resolve trước khi parse.
+- API đối chiếu ID/shortcode của bài yêu cầu với dữ liệu parse được.
+- Facebook phân biệt post ID/`pfbid` và Reel/video ID.
+- Không lấy bài share kèm, bài gợi ý hoặc bài đầu profile/nhóm nếu không khớp.
+- Nếu không đủ bằng chứng khớp bài, trả `POST_MISMATCH` và không xuất số liệu bài khác.
+- `canonical_url` là URL sau khi resolve/fetch, không chỉ echo URL đầu vào khi chưa xác định được bài.
+
+## Endpoint async
+
+Dùng khi client bị giới hạn thời gian, ví dụ Vercel 300 giây.
+
+### Submit
+
+```text
+POST /v1/jobs/posts/metrics
+Idempotency-Key: optional
+```
+
+HTTP `202`:
 
 ```json
 {
-  "ok": false,
-  "error": {
-    "code": "UNAUTHORIZED",
-    "message": "Thiếu hoặc sai API key"
-  }
+  "ok": true,
+  "job_id": "abc",
+  "status": "queued"
 }
 ```
 
-Các lỗi còn lại: HTTP `200`, nhưng `ok` là `false`.
+### Poll
 
-```json
-{
-  "ok": false,
-  "error": {
-    "code": "POST_NOT_FOUND",
-    "message": "Không tìm thấy bài viết"
-  }
-}
+```text
+GET /v1/jobs/{job_id}
 ```
 
-Hệ thống tích hợp phải kiểm tra `ok`, không chỉ nhìn HTTP status.
+`status`: `queued`, `running`, `succeeded`, `failed`.
 
-### Mã lỗi
+Khi `succeeded`, `result` dùng cùng schema với `/v1/posts/metrics`.
 
-| Code | HTTP | Khi nào | Có nên gọi lại |
-|---|---|---|---|
-| `UNAUTHORIZED` | 401 | Thiếu hoặc sai API key | Không |
-| `INVALID_URL` | 200 | URL sai định dạng hoặc không phải https | Không |
-| `UNSUPPORTED_URL` | 200 | Link không thuộc nền tảng hỗ trợ | Không |
-| `POST_NOT_FOUND` | 200 | Bài đã xóa, không tồn tại, hoặc không xem công khai được | Không |
-| `LOGIN_REQUIRED` | 200 | Nền tảng bắt đăng nhập | Không, trừ khi phía API đã cập nhật cookie |
-| `PARSE_FAILED` | 200 | Tải được trang nhưng không đọc được dữ liệu | Có thể thử lại 1 lần |
-| `UPSTREAM_ERROR` | 200 | Timeout, mạng lỗi, hoặc nền tảng chặn tạm thời | Có |
+### Hành vi job
 
-## Cách tích hợp ổn định
+- Job và cache lưu SQLite trên đĩa, sống qua restart của cùng một instance Altare.
+- Free plan hiện là 1 instance. Nếu chạy nhiều instance, cần ổ đĩa dùng chung.
+- Job timeout: 180 giây.
+- Tối đa 3 lần thử với lỗi tạm thời.
+- Kết quả job giữ 24 giờ.
+- `Idempotency-Key` giúp client retry submit mà không tạo job trùng, trong phạm vi cùng API key.
+- `job_id` không thay cho xác thực. Poll phải gửi `X-API-Key`, và chỉ đọc được job của key đó.
+- Restart: job `running` được đưa lại `queued` nếu chưa hết số lần thử.
+- Client ngắt kết nối không hủy job đã submit. Client poll lại bằng `job_id`.
+- Endpoint đồng bộ vẫn chạy trực tiếp, không bắt buộc dùng job.
 
-1. Gọi tuần tự hoặc giới hạn số request song song. Không bắn hàng loạt link cùng lúc.
-2. Timeout client nên từ 120 đến 180 giây.
-3. Chỉ retry `UPSTREAM_ERROR` và timeout. Nên retry tối đa 3 lần, chờ tăng dần: 3s, 8s, 15s.
-4. Cache kết quả `ok: true`. Chỉ gọi lại link mới hoặc link lỗi tạm thời.
-5. Lưu `error.code` cho bài xóa hoặc không có link, không bắt buộc mọi dòng đều có số liệu.
+## Cache
 
-## Ví dụ gọi API
+- Cache thành công giữ 24 giờ, nhưng chỉ trả cache nếu còn trong `max_age_seconds`.
+- Mặc định `max_age_seconds = 3600`, phù hợp cập nhật tương tác mỗi giờ.
+- `fetched_at` là thời điểm lấy dữ liệu gốc. Trả cache không đổi `fetched_at` thành thời gian hiện tại.
+- `cached` và `cache_age_seconds` cho biết dữ liệu có lấy từ cache hay không.
+- Request đồng thời cho cùng một bài được gộp, chỉ fetch một lần.
+- TTL lỗi tạm thời (`UPSTREAM_ERROR`, `PARSE_FAILED`): 60 giây.
+- TTL bài không truy cập được (`POST_NOT_FOUND`, `LOGIN_REQUIRED`, `POST_MISMATCH`): 10 phút.
+- `refresh: true` bỏ qua cache.
 
-### PowerShell
+## Mã lỗi
 
-```powershell
-Invoke-RestMethod `
-  -Method POST `
-  -Uri "https://socialapi.go.altare.global/v1/posts/metrics" `
-  -Headers @{ "X-API-Key" = "<API_KEY>" } `
-  -ContentType "application/json" `
-  -Body '{"url":"https://www.tiktok.com/@tiktok/video/7106594312292453675"}'
-```
+| Code | HTTP | Gọi lại |
+|---|---|---|
+| `UNAUTHORIZED` | 401 | Không |
+| `INVALID_URL` | 200 | Không |
+| `UNSUPPORTED_URL` | 200 | Không |
+| `POST_NOT_FOUND` | 200 | Không |
+| `POST_MISMATCH` | 200 | Không |
+| `LOGIN_REQUIRED` | 200 | Không |
+| `JOB_NOT_FOUND` | 200 | Không |
+| `PARSE_FAILED` | 200 | Có thể 1 lần |
+| `UPSTREAM_ERROR` | 200 | Có |
 
-### curl
-
-```bash
-curl -X POST "https://socialapi.go.altare.global/v1/posts/metrics" \
-  -H "Content-Type: application/json" \
-  -H "X-API-Key: <API_KEY>" \
-  -d "{\"url\":\"https://www.tiktok.com/@tiktok/video/7106594312292453675\"}"
-```
-
-### Python
+## Ví dụ async
 
 ```python
+import time
 import requests
 
-response = requests.post(
-    "https://socialapi.go.altare.global/v1/posts/metrics",
-    headers={"X-API-Key": "<API_KEY>"},
+headers = {"X-API-Key": "<API_KEY>"}
+submit = requests.post(
+    "https://socialapi.go.altare.global/v1/jobs/posts/metrics",
+    headers={**headers, "Idempotency-Key": "sub-001"},
     json={"url": "https://www.tiktok.com/@tiktok/video/7106594312292453675"},
-    timeout=180,
-)
-data = response.json()
+    timeout=30,
+).json()
 
-if data.get("ok"):
-    print(data["platform"], data["metrics"], data["content"])
-else:
-    print(data["error"]["code"], data["error"]["message"])
+while True:
+    job = requests.get(
+        f"https://socialapi.go.altare.global/v1/jobs/{submit['job_id']}",
+        headers=headers,
+        timeout=30,
+    ).json()
+    if job["status"] in {"succeeded", "failed"}:
+        break
+    time.sleep(2)
 ```
-
-### JavaScript
-
-```javascript
-const response = await fetch("https://socialapi.go.altare.global/v1/posts/metrics", {
-  method: "POST",
-  headers: {
-    "Content-Type": "application/json",
-    "X-API-Key": "<API_KEY>",
-  },
-  body: JSON.stringify({
-    url: "https://www.tiktok.com/@tiktok/video/7106594312292453675",
-  }),
-});
-
-const data = await response.json();
-if (data.ok) {
-  console.log(data.platform, data.metrics, data.content);
-} else {
-  console.log(data.error.code, data.error.message);
-}
-```
-
-## Checklist cho hệ thống tích hợp
-
-- Gửi đúng `X-API-Key`
-- Gửi URL `https` của bài viết, không gửi link trang cá nhân
-- Đọc `ok` trước khi lấy `metrics`
-- Coi `null` là thiếu dữ liệu, không đổi thành `0`
-- Retry có giới hạn với lỗi tạm thời
-- Không public `API_KEY`

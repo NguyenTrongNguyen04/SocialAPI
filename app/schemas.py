@@ -3,6 +3,8 @@ from pydantic import BaseModel, Field
 
 class MetricsRequest(BaseModel):
     url: str = Field(min_length=1)
+    max_age_seconds: int | None = Field(default=None, ge=0)
+    refresh: bool = False
 
 
 class MetricsValues(BaseModel):

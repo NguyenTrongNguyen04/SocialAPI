@@ -1,4 +1,5 @@
 from pathlib import Path
+import tempfile
 
 from fastapi.testclient import TestClient
 
@@ -11,6 +12,7 @@ def make_client(fetch_page=None):
     app = create_app(
         api_key="test-key",
         fetch_page=fetch_page,
+        data_dir=tempfile.mkdtemp(),
     )
     return TestClient(app)
 
@@ -88,7 +90,13 @@ def test_metrics_success_with_fake_fetcher():
     assert body["ok"] is True
     assert body["platform"] == "tiktok"
     assert body["content"] == "Caption TikTok mau"
-    assert body["metrics"] == {"reactions": 1200, "comments": 34, "shares": 12}
+    assert body["metrics"]["reactions"] == 1200
+    assert body["metrics"]["comments"] == 34
+    assert body["metrics"]["shares"] == 12
+    assert body["metrics"]["views"] == 9999
+    assert body["post_id"] == "123"
+    assert body["meta"]["cached"] is False
+    assert body["content_type"] == "video"
 
 
 def test_metrics_login_required():

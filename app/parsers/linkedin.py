@@ -52,6 +52,15 @@ def parse_linkedin(page: str, url: str) -> ParsedPost:
     description = meta_content(page, "og:description") or meta_content(page, "og:title")
     if result.content is None and description:
         result.content = description
+    activity = re.search(r"(?:activity|ugcPost)[:%](\d+)", url or "", re.I)
+    if activity and activity.group(1) in (page or ""):
+        result.post_id = activity.group(1)
+        result.identity_tokens.add(activity.group(1))
+        result.matched = True
+    if result.content:
+        result.content_type = "unknown"
+    if result.has_data():
+        result.visibility = "public"
 
     lowered = (page or "").lower()
     if not result.has_data() and ("page not found" in lowered or "this post cannot be displayed" in lowered):

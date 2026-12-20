@@ -1,0 +1,84 @@
+import re
+from dataclasses import dataclass, field
+from urllib.parse import parse_qs, urlsplit
+
+TIKTOK_ID_RE = re.compile(r"/(?:video|photo)/(\d+)")
+INSTAGRAM_CODE_RE = re.compile(r"/(?:p|reel|reels|tv)/([^/?#]+)")
+THREADS_CODE_RE = re.compile(r"/(?:post|t)/([^/?#]+)")
+FACEBOOK_REEL_RE = re.compile(r"/(?:reel|reels|videos)/(\d+)")
+FACEBOOK_POST_RE = re.compile(r"/posts/([^/?#]+)")
+PFBID_RE = re.compile(r"pfbid[A-Za-z0-9]+")
+LINKEDIN_ACTIVITY_RE = re.compile(r"(?:activity|ugcPost|share)[:%](\d+)", re.I)
+
+
+@dataclass
+class PostIdentity:
+    tokens: set[str] = field(default_factory=set)
+    kind: str | None = None
+
+    def known(self) -> bool:
+        return bool(self.tokens)
+
+
+def _add(identity: PostIdentity, value: str | None) -> None:
+    if value:
+        identity.tokens.add(str(value))
+
+
+def extract_identity(platform: str, url: str) -> PostIdentity:
+    identity = PostIdentity()
+    parts = urlsplit(url or "")
+    path = parts.path or ""
+    query = parse_qs(parts.query)
+
+    if platform == "tiktok":
+        match = TIKTOK_ID_RE.search(path)
+        if match:
+            _add(identity, match.group(1))
+            identity.kind = "video"
+        return identity
+
+    if platform == "instagram":
+        match = INSTAGRAM_CODE_RE.search(path)
+        if match:
+            _add(identity, match.group(1))
+            identity.kind = "shortcode"
+        return identity
+
+    if platform == "threads":
+        match = THREADS_CODE_RE.search(path)
+        if match:
+            _add(identity, match.group(1))
+            identity.kind = "shortcode"
+        return identity
+
+    if platform == "facebook":
+        reel = FACEBOOK_REEL_RE.search(path)
+        if reel:
+            _add(identity, reel.group(1))
+            identity.kind = "video"
+        post = FACEBOOK_POST_RE.search(path)
+        if post:
+            _add(identity, post.group(1))
+            identity.kind = identity.kind or "post"
+        for pfbid in PFBID_RE.findall(url or ""):
+            _add(identity, pfbid)
+            identity.kind = identity.kind or "post"
+        for key in ("story_fbid", "fbid", "v"):
+            for value in query.get(key, []):
+                _add(identity, value)
+        return identity
+
+    if platform == "linkedin":
+        for match in LINKEDIN_ACTIVITY_RE.findall(url or ""):
+            _add(identity, match)
+            identity.kind = "activity"
+        return identity
+
+    return identity
+
+
+def identities_overlap(requested: PostIdentity, parsed_tokens: set[str]) -> bool:
+    if not requested.known() or not parsed_tokens:
+        return False
+    return bool(requested.tokens & parsed_tokens)

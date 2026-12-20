@@ -47,10 +47,8 @@ def fetch_html(
                 nxt = urljoin(current, location)
                 current = assert_same_platform(nxt, platform)
                 continue
-            if status == 404:
-                raise ApiError("POST_NOT_FOUND", "Khong tim thay bai viet")
-            if status in (401, 403):
-                raise ApiError("LOGIN_REQUIRED", "Nen tang yeu cau dang nhap hoac cookie hop le")
+            if status in (401, 403, 404):
+                raise ApiError("UPSTREAM_ERROR", "Nen tang tra loi khong du de ket luan bai viet")
             if status >= 400:
                 raise ApiError("UPSTREAM_ERROR", f"Nen tang tra HTTP {status}")
             body = response.content or b""

@@ -16,6 +16,7 @@ class Settings:
     tiktok_cookie: str
     threads_cookie: str
     linkedin_cookie: str
+    data_dir: str
 
 
 def _clean(value: str | None) -> str:
@@ -33,4 +34,5 @@ def load_settings() -> Settings:
         tiktok_cookie=_clean(os.getenv("TIKTOK_COOKIE")),
         threads_cookie=_clean(os.getenv("THREADS_COOKIE")),
         linkedin_cookie=_clean(os.getenv("LINKEDIN_COOKIE")),
+        data_dir=_clean(os.getenv("DATA_DIR")) or str(ROOT / "data"),
     )

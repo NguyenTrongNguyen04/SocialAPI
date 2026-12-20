@@ -4,6 +4,10 @@ API nhận URL Facebook, TikTok, Instagram, Threads hoặc LinkedIn, tự nhận
 
 Tài liệu tích hợp cho hệ thống khác: [docs/INTEGRATION.md](docs/INTEGRATION.md)
 
+Ngoài `POST /v1/posts/metrics`, API còn hỗ trợ job async:
+- `POST /v1/jobs/posts/metrics`
+- `GET /v1/jobs/{job_id}`
+
 Local chạy tại `http://127.0.0.1:8000`. Khi deploy, app lắng nghe `0.0.0.0` và cổng `PORT`.
 
 ## Cài đặt
