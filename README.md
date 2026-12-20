@@ -1,6 +1,8 @@
 # Social Metrics API
 
-API local nhận URL Facebook, TikTok, Instagram hoặc Threads, tự nhận diện nền tảng, rồi trả về nội dung bài cùng số react, comment và share.
+API nhận URL Facebook, TikTok, Instagram, Threads hoặc LinkedIn, tự nhận diện nền tảng, rồi trả về nội dung bài cùng số react, comment và share.
+
+Tài liệu tích hợp cho hệ thống khác: [docs/INTEGRATION.md](docs/INTEGRATION.md)
 
 Local chạy tại `http://127.0.0.1:8000`. Khi deploy, app lắng nghe `0.0.0.0` và cổng `PORT`.
 
