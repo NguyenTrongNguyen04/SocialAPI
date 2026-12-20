@@ -1,4 +1,4 @@
-from app.htmlutil import extract_json_blobs, parse_count, walk
+from app.htmlutil import extract_json_blobs, parse_count, parse_duration, walk
 from app.parsers.common import ParsedPost
 from app.timeutil import to_utc_iso
 
@@ -86,7 +86,7 @@ def _fill_tiktok_metadata(result: ParsedPost, item: dict) -> None:
         result.content_type = "carousel" if len(images) > 1 else "image"
     elif video:
         result.content_type = "video"
-        result.video_duration_seconds = parse_count(video.get("duration"))
+        result.video_duration_seconds = parse_duration(video.get("duration"))
         result.image_count = 0
     elif result.content:
         result.content_type = "text"

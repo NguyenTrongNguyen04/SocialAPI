@@ -41,7 +41,18 @@ Kiểm tra server:
 
 ```powershell
 curl http://127.0.0.1:8000/health
+curl http://127.0.0.1:8000/health/ready
 ```
+
+Vận hành, volume và backup: [docs/OPERATIONS.md](docs/OPERATIONS.md)
+
+Benchmark giả lập:
+
+```powershell
+python scripts/benchmark_sim.py
+```
+
+Benchmark link thật chỉ chạy khi có `SOCIALAPI_LIVE_URLS`. Xem [docs/BENCHMARK.md](docs/BENCHMARK.md).
 
 ## Gọi lấy số liệu
 
@@ -76,3 +87,5 @@ python -m pytest tests -q
 ```
 
 Test tự động không gọi Facebook, TikTok hay Instagram thật. Sau khi điền cookie, hãy thử tay một link công khai của mỗi nền tảng.
+
+API không giới hạn rate theo API key. Điều đó không có nghĩa là năng lực xử lý vô hạn. Concurrency nội bộ chỉ làm request chờ slot, không trả HTTP 429.

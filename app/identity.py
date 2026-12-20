@@ -1,6 +1,6 @@
 import re
 from dataclasses import dataclass, field
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 TIKTOK_ID_RE = re.compile(r"/(?:video|photo)/(\d+)")
 INSTAGRAM_CODE_RE = re.compile(r"/(?:p|reel|reels|tv)/([^/?#]+)")
@@ -8,7 +8,8 @@ THREADS_CODE_RE = re.compile(r"/(?:post|t)/([^/?#]+)")
 FACEBOOK_REEL_RE = re.compile(r"/(?:reel|reels|videos)/(\d+)")
 FACEBOOK_POST_RE = re.compile(r"/posts/([^/?#]+)")
 PFBID_RE = re.compile(r"pfbid[A-Za-z0-9]+")
-LINKEDIN_ACTIVITY_RE = re.compile(r"(?:activity|ugcPost|share)[:%](\d+)", re.I)
+LINKEDIN_URN_RE = re.compile(r"urn:li:(activity|ugcPost|share):(\d+)", re.I)
+LINKEDIN_SLUG_RE = re.compile(r"(?:^|[-_/])(activity|ugcPost|share)-(\d+)(?:[-_/]|$)", re.I)
 
 
 @dataclass
@@ -70,9 +71,13 @@ def extract_identity(platform: str, url: str) -> PostIdentity:
         return identity
 
     if platform == "linkedin":
-        for match in LINKEDIN_ACTIVITY_RE.findall(url or ""):
-            _add(identity, match)
-            identity.kind = "activity"
+        decoded = unquote(url or "")
+        for kind, value in LINKEDIN_URN_RE.findall(decoded):
+            _add(identity, value)
+            identity.kind = kind
+        for kind, value in LINKEDIN_SLUG_RE.findall(unquote(path)):
+            _add(identity, value)
+            identity.kind = identity.kind or kind
         return identity
 
     return identity

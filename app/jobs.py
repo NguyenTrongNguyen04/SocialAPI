@@ -1,43 +1,140 @@
 import hashlib
 import json
+import logging
+import random
 import threading
 import time
 import uuid
 
+from app.attempts import AttemptBudget, reset_attempt_budget, reset_job_attempt, set_attempt_budget, set_job_attempt
+from app.deadline import Deadline, reset_deadline, set_deadline
+from app.detector import detect_platform
 from app.errors import ApiError
+from app.runtime_config import RuntimeConfig, load_runtime_config
 from app.service import FetchPage, resolve_post
-from app.store import JOB_MAX_ATTEMPTS, JOB_TIMEOUT_SECONDS, Store
+from app.store import Store
+
+logger = logging.getLogger("socialapi.jobs")
+RETRYABLE = {"UPSTREAM_ERROR", "PARSE_FAILED"}
 
 
 def api_key_hash(api_key: str) -> str:
     return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
 
 
+def payload_hash(request_data: dict) -> str:
+    encoded = json.dumps(request_data, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 class JobWorker:
-    def __init__(self, store: Store, fetch_page: FetchPage):
+    def __init__(
+        self,
+        store: Store,
+        fetch_page: FetchPage,
+        coordinator=None,
+        coalescer=None,
+        config: RuntimeConfig | None = None,
+    ):
         self.store = store
         self.fetch_page = fetch_page
+        self.coordinator = coordinator
+        self.coalescer = coalescer
+        self.config = config or load_runtime_config()
+        self.owner = uuid.uuid4().hex
         self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._loop, name="socialapi-jobs", daemon=True)
+        self._accepting = True
+        self._threads: list[threading.Thread] = []
+        self.last_success_at = None
+        self.last_heartbeat_at = None
+        self._claim_errors = 0
 
     def start(self) -> None:
-        self.store.requeue_stale_running()
-        self._thread.start()
+        self.store.recover_expired_leases(self.config.job_max_attempts)
+        for index in range(self.config.global_concurrency):
+            thread = threading.Thread(target=self._loop, name=f"socialapi-jobs-{index}", daemon=True)
+            self._threads.append(thread)
+            thread.start()
 
     def stop(self) -> None:
+        self._accepting = False
         self._stop.set()
+        for thread in self._threads:
+            thread.join(timeout=2)
+
+    def alive(self) -> bool:
+        return any(thread.is_alive() for thread in self._threads) and not self._stop.is_set()
 
     def _loop(self) -> None:
         while not self._stop.is_set():
-            job = self.store.claim_job()
+            if not self._accepting:
+                break
+            try:
+                self.store.recover_expired_leases(self.config.job_max_attempts)
+                job = self.store.claim_job(self.owner, self.config.job_lease_seconds)
+                self.last_heartbeat_at = time.time()
+                self._claim_errors = 0
+            except Exception:
+                self._claim_errors += 1
+                logger.exception("job claim failed")
+                if self._claim_errors >= 5:
+                    time.sleep(2)
+                else:
+                    time.sleep(0.5)
+                continue
             if not job:
+                self.store.cleanup_expired(self.config.cleanup_batch_size)
                 time.sleep(0.2)
                 continue
             self._run(job)
 
     def _run(self, job: dict) -> None:
         request_data = json.loads(job["request_json"])
-        started = time.time()
+        platform = "unknown"
+        try:
+            platform = detect_platform(request_data["url"]).platform
+        except ApiError:
+            platform = "unknown"
+
+        acquired = True
+        if self.coordinator is not None:
+            acquired = self.coordinator.acquire(platform, timeout=self.config.job_budget_seconds)
+        if not acquired:
+            self.store.finish_job(
+                job["job_id"],
+                self.owner,
+                "queued",
+                error={"code": "UPSTREAM_ERROR", "message": "Chưa lấy được slot xử lý"},
+                next_attempt_at=time.time() + 1,
+            )
+            return
+
+        started_at = job.get("processing_started_at") or time.time()
+        remaining = self.config.job_budget_seconds - max(0.0, time.time() - started_at)
+        if remaining <= 0:
+            self.store.finish_job(
+                job["job_id"],
+                self.owner,
+                "failed",
+                error={"code": "UPSTREAM_ERROR", "message": "Hết ngân sách thời gian xử lý"},
+            )
+            if self.coordinator is not None:
+                self.coordinator.release(platform)
+            return
+        deadline = Deadline(remaining)
+        token = set_deadline(deadline)
+        attempt_token = set_attempt_budget(AttemptBudget(self.config.job_max_attempts))
+        job_attempt_token = set_job_attempt(job["attempts"])
+        started = time.monotonic()
+        heartbeat_stop = threading.Event()
+
+        def _heartbeat():
+            while not heartbeat_stop.wait(self.config.job_lease_seconds / 3):
+                if not self.store.heartbeat(job["job_id"], self.owner, self.config.job_lease_seconds):
+                    break
+
+        beat = threading.Thread(target=_heartbeat, daemon=True)
+        beat.start()
         try:
             result = resolve_post(
                 request_data["url"],
@@ -45,52 +142,70 @@ class JobWorker:
                 store=self.store,
                 max_age_seconds=request_data.get("max_age_seconds"),
                 refresh=bool(request_data.get("refresh")),
+                coordinator=None,
+                coalescer=self.coalescer,
             )
-            if time.time() - started > JOB_TIMEOUT_SECONDS:
-                raise ApiError("UPSTREAM_ERROR", "Job vuot qua thoi gian cho phep")
-            self.store.finish_job(job["job_id"], "succeeded", result=result)
+            deadline.check()
+            saved = self.store.finish_job(job["job_id"], self.owner, "succeeded", result=result)
+            if saved:
+                self.last_success_at = time.time()
+            logger.info(
+                "job_done job_id=%s platform=%s attempt=%s queue_wait_ms=%s processing_ms=%s cache=%s",
+                job["job_id"],
+                platform,
+                job["attempts"],
+                job.get("queue_wait_ms"),
+                int((time.monotonic() - started) * 1000),
+                result.get("meta", {}).get("cached"),
+            )
         except ApiError as exc:
-            if exc.code in {"UPSTREAM_ERROR", "PARSE_FAILED"} and job["attempts"] < JOB_MAX_ATTEMPTS:
-                self.store.finish_job(job["job_id"], "queued", error={"code": exc.code, "message": exc.message})
-                return
-            self.store.finish_job(job["job_id"], "failed", error={"code": exc.code, "message": exc.message})
+            self._fail_or_retry(job, exc.code, exc.message, platform)
         except Exception:
+            logger.exception("job failed job_id=%s", job["job_id"])
+            self._fail_or_retry(job, "UPSTREAM_ERROR", "Job thất bại", platform)
+        finally:
+            heartbeat_stop.set()
+            reset_job_attempt(job_attempt_token)
+            reset_attempt_budget(attempt_token)
+            reset_deadline(token)
+            if self.coordinator is not None:
+                self.coordinator.release(platform)
+
+    def _fail_or_retry(self, job: dict, code: str, message: str, platform: str) -> None:
+        started_at = job.get("processing_started_at") or time.time()
+        remaining = self.config.job_budget_seconds - max(0.0, time.time() - started_at)
+        delay = min(8, 2 ** (job["attempts"] - 1)) + random.random()
+        if code in RETRYABLE and job["attempts"] < self.config.job_max_attempts and remaining > delay:
             self.store.finish_job(
                 job["job_id"],
-                "failed",
-                error={"code": "UPSTREAM_ERROR", "message": "Job that bai"},
+                self.owner,
+                "queued",
+                error={"code": code, "message": message},
+                next_attempt_at=time.time() + delay,
             )
+            logger.info("job_retry job_id=%s platform=%s attempt=%s error_code=%s", job["job_id"], platform, job["attempts"], code)
+            return
+        self.store.finish_job(job["job_id"], self.owner, "failed", error={"code": code, "message": message})
+        logger.info("job_failed job_id=%s platform=%s attempt=%s error_code=%s", job["job_id"], platform, job["attempts"], code)
 
 
 def submit_job(store: Store, api_key: str, request_data: dict, idempotency_key: str | None) -> dict:
+    from app.store import IdempotencyConflict
+
     key_hash = api_key_hash(api_key)
-    if idempotency_key:
-        existing = store.get_idempotent_job(key_hash, idempotency_key)
-        if existing:
-            job = store.get_job(existing)
-            if job:
-                return {"job_id": existing, "status": job["status"]}
     job_id = uuid.uuid4().hex
-    store.create_job(job_id, key_hash, request_data)
-    if idempotency_key:
-        store.save_idempotency(key_hash, idempotency_key, job_id)
-        existing = store.get_idempotent_job(key_hash, idempotency_key)
-        if existing and existing != job_id:
-            job = store.get_job(existing)
-            if job:
-                return {"job_id": existing, "status": job["status"]}
-    return {"job_id": job_id, "status": "queued"}
+    try:
+        job = store.create_job_with_idempotency(job_id, key_hash, request_data, payload_hash(request_data), idempotency_key)
+    except IdempotencyConflict as exc:
+        raise ApiError("IDEMPOTENCY_CONFLICT", str(exc)) from exc
+    return {"job_id": job["job_id"], "status": job["status"]}
 
 
 def read_job(store: Store, api_key: str, job_id: str) -> dict:
     job = store.get_job(job_id)
     if not job or job["api_key_hash"] != api_key_hash(api_key):
         raise ApiError("JOB_NOT_FOUND", "Không tìm thấy job")
-    payload = {
-        "ok": job["status"] == "succeeded",
-        "job_id": job_id,
-        "status": job["status"],
-    }
+    payload = {"ok": job["status"] == "succeeded", "job_id": job_id, "status": job["status"]}
     if job["status"] == "succeeded" and job["result_json"]:
         payload["result"] = json.loads(job["result_json"])
     if job["status"] == "failed" and job["error_json"]:

@@ -1,7 +1,7 @@
 import json
 import sqlite3
-import threading
 import time
+import uuid
 from pathlib import Path
 
 SUCCESS_TTL_SECONDS = 24 * 3600
@@ -13,20 +13,27 @@ JOB_MAX_ATTEMPTS = 3
 DEFAULT_MAX_AGE_SECONDS = 3600
 
 
+class IdempotencyConflict(Exception):
+    pass
+
+
 class Store:
     def __init__(self, path: Path):
-        self.path = path
+        self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
         self._init()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=30)
+        conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
     def _init(self) -> None:
-        with self._connect() as conn:
+        conn = self._connect()
+        try:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS cache (
@@ -41,38 +48,63 @@ class Store:
                     api_key_hash TEXT NOT NULL,
                     status TEXT NOT NULL,
                     request_json TEXT NOT NULL,
+                    payload_hash TEXT,
                     result_json TEXT,
                     error_json TEXT,
                     attempts INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
-                    expires_at REAL NOT NULL
+                    expires_at REAL NOT NULL,
+                    next_attempt_at REAL NOT NULL DEFAULT 0,
+                    lease_owner TEXT,
+                    lease_expires_at REAL,
+                    processing_started_at REAL,
+                    queue_wait_ms INTEGER
                 );
                 CREATE TABLE IF NOT EXISTS idempotency (
                     api_key_hash TEXT NOT NULL,
                     idem_key TEXT NOT NULL,
                     job_id TEXT NOT NULL,
+                    payload_hash TEXT,
                     created_at REAL NOT NULL,
                     PRIMARY KEY (api_key_hash, idem_key)
                 );
+                CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(status, next_attempt_at, created_at);
+                CREATE INDEX IF NOT EXISTS idx_jobs_lease ON jobs(status, lease_expires_at);
+                CREATE INDEX IF NOT EXISTS idx_cache_expires ON cache(expires_at);
+                CREATE INDEX IF NOT EXISTS idx_jobs_expires ON jobs(expires_at);
                 """
             )
+            self._ensure_column(conn, "jobs", "payload_hash", "TEXT")
+            self._ensure_column(conn, "jobs", "next_attempt_at", "REAL NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "jobs", "lease_owner", "TEXT")
+            self._ensure_column(conn, "jobs", "lease_expires_at", "REAL")
+            self._ensure_column(conn, "jobs", "processing_started_at", "REAL")
+            self._ensure_column(conn, "jobs", "queue_wait_ms", "INTEGER")
+            self._ensure_column(conn, "idempotency", "payload_hash", "TEXT")
+        finally:
+            conn.close()
+
+    def _ensure_column(self, conn: sqlite3.Connection, table: str, column: str, decl: str) -> None:
+        existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
 
     def get_cache(self, cache_key: str) -> dict | None:
         now = time.time()
-        with self._connect() as conn:
+        conn = self._connect()
+        try:
             row = conn.execute("SELECT * FROM cache WHERE cache_key = ?", (cache_key,)).fetchone()
+        finally:
+            conn.close()
         if not row or row["expires_at"] < now:
             return None
-        return {
-            "kind": row["kind"],
-            "payload": json.loads(row["payload"]),
-            "fetched_at": row["fetched_at"],
-        }
+        return {"kind": row["kind"], "payload": json.loads(row["payload"]), "fetched_at": row["fetched_at"]}
 
     def set_cache(self, cache_key: str, kind: str, payload: dict, ttl_seconds: int) -> float:
         now = time.time()
-        with self._lock, self._connect() as conn:
+        conn = self._connect()
+        try:
             conn.execute(
                 """
                 INSERT INTO cache(cache_key, kind, payload, fetched_at, expires_at)
@@ -85,96 +117,257 @@ class Store:
                 """,
                 (cache_key, kind, json.dumps(payload, ensure_ascii=False), now, now + ttl_seconds),
             )
+        finally:
+            conn.close()
         return now
 
-    def create_job(self, job_id: str, api_key_hash: str, request_data: dict) -> None:
+    def create_job_with_idempotency(
+        self,
+        job_id: str,
+        api_key_hash: str,
+        request_data: dict,
+        payload_hash: str,
+        idem_key: str | None,
+    ) -> dict:
         now = time.time()
-        with self._lock, self._connect() as conn:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if idem_key:
+                row = conn.execute(
+                    "SELECT job_id, payload_hash FROM idempotency WHERE api_key_hash = ? AND idem_key = ?",
+                    (api_key_hash, idem_key),
+                ).fetchone()
+                if row:
+                    job = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (row["job_id"],)).fetchone()
+                    if job and job["expires_at"] >= now:
+                        if (row["payload_hash"] or job["payload_hash"]) != payload_hash:
+                            conn.execute("ROLLBACK")
+                            raise IdempotencyConflict("Idempotency-Key đã dùng cho payload khác")
+                        conn.execute("COMMIT")
+                        return dict(job)
+                    conn.execute(
+                        "DELETE FROM idempotency WHERE api_key_hash = ? AND idem_key = ?",
+                        (api_key_hash, idem_key),
+                    )
             conn.execute(
                 """
-                INSERT INTO jobs(job_id, api_key_hash, status, request_json, attempts, created_at, updated_at, expires_at)
-                VALUES (?, ?, 'queued', ?, 0, ?, ?, ?)
+                INSERT INTO jobs(
+                    job_id, api_key_hash, status, request_json, payload_hash, attempts,
+                    created_at, updated_at, expires_at, next_attempt_at
+                ) VALUES (?, ?, 'queued', ?, ?, 0, ?, ?, ?, ?)
                 """,
-                (job_id, api_key_hash, json.dumps(request_data), now, now, now + JOB_TTL_SECONDS),
+                (job_id, api_key_hash, json.dumps(request_data), payload_hash, now, now, now + JOB_TTL_SECONDS, now),
             )
+            if idem_key:
+                conn.execute(
+                    """
+                    INSERT INTO idempotency(api_key_hash, idem_key, job_id, payload_hash, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (api_key_hash, idem_key, job_id, payload_hash, now),
+                )
+            conn.execute("COMMIT")
+        except IdempotencyConflict:
+            raise
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.OperationalError:
+                pass
+            raise
+        finally:
+            conn.close()
+        return self.get_job(job_id)
 
     def get_job(self, job_id: str) -> dict | None:
-        with self._connect() as conn:
+        conn = self._connect()
+        try:
             row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        finally:
+            conn.close()
         if not row or row["expires_at"] < time.time():
             return None
         return dict(row)
 
-    def claim_job(self) -> dict | None:
+    def claim_job(self, owner: str, lease_seconds: int, limit: int = 1) -> dict | None:
         now = time.time()
-        with self._lock, self._connect() as conn:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT * FROM jobs WHERE status = 'queued' AND expires_at >= ? ORDER BY created_at LIMIT 1",
-                (now,),
+                """
+                SELECT * FROM jobs
+                WHERE expires_at >= ?
+                  AND next_attempt_at <= ?
+                  AND (
+                    status = 'queued'
+                    OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?)
+                  )
+                ORDER BY created_at
+                LIMIT ?
+                """,
+                (now, now, now, limit),
             ).fetchone()
             if not row:
+                conn.execute("COMMIT")
                 return None
-            conn.execute(
-                "UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE job_id = ?",
-                (now, row["job_id"]),
-            )
-            claimed = dict(row)
-            claimed["attempts"] = row["attempts"] + 1
-            claimed["status"] = "running"
-            return claimed
-
-    def finish_job(self, job_id: str, status: str, result: dict | None = None, error: dict | None = None) -> None:
-        now = time.time()
-        with self._lock, self._connect() as conn:
+            started = row["processing_started_at"] or now
+            wait_ms = int(max(0, (now - row["created_at"]) * 1000)) if row["processing_started_at"] is None else row["queue_wait_ms"]
             conn.execute(
                 """
                 UPDATE jobs
-                SET status = ?, result_json = ?, error_json = ?, updated_at = ?
+                SET status = 'running',
+                    attempts = attempts + 1,
+                    updated_at = ?,
+                    lease_owner = ?,
+                    lease_expires_at = ?,
+                    processing_started_at = ?,
+                    queue_wait_ms = ?
                 WHERE job_id = ?
+                """,
+                (now, owner, now + lease_seconds, started, wait_ms, row["job_id"]),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+        claimed = self.get_job(row["job_id"])
+        return claimed
+
+    def heartbeat(self, job_id: str, owner: str, lease_seconds: int) -> bool:
+        now = time.time()
+        conn = self._connect()
+        try:
+            cur = conn.execute(
+                """
+                UPDATE jobs SET lease_expires_at = ?, updated_at = ?
+                WHERE job_id = ? AND lease_owner = ? AND status = 'running'
+                """,
+                (now + lease_seconds, now, job_id, owner),
+            )
+            return cur.rowcount == 1
+        finally:
+            conn.close()
+
+    def finish_job(
+        self,
+        job_id: str,
+        owner: str,
+        status: str,
+        result: dict | None = None,
+        error: dict | None = None,
+        next_attempt_at: float | None = None,
+    ) -> bool:
+        now = time.time()
+        conn = self._connect()
+        try:
+            cur = conn.execute(
+                """
+                UPDATE jobs
+                SET status = ?, result_json = ?, error_json = ?, updated_at = ?,
+                    next_attempt_at = ?, lease_owner = NULL, lease_expires_at = NULL
+                WHERE job_id = ? AND lease_owner = ? AND status = 'running'
                 """,
                 (
                     status,
                     json.dumps(result, ensure_ascii=False) if result is not None else None,
                     json.dumps(error, ensure_ascii=False) if error is not None else None,
                     now,
+                    next_attempt_at or now,
                     job_id,
+                    owner,
                 ),
             )
+            return cur.rowcount == 1
+        finally:
+            conn.close()
 
-    def requeue_stale_running(self) -> None:
+    def recover_expired_leases(self, max_attempts: int) -> None:
         now = time.time()
-        with self._lock, self._connect() as conn:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 UPDATE jobs
-                SET status = 'queued', updated_at = ?
-                WHERE status = 'running' AND attempts < ?
+                SET status = 'queued', lease_owner = NULL, lease_expires_at = NULL, updated_at = ?, next_attempt_at = ?
+                WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ? AND attempts < ?
                 """,
-                (now, JOB_MAX_ATTEMPTS),
+                (now, now, now, max_attempts),
             )
             conn.execute(
                 """
                 UPDATE jobs
-                SET status = 'failed', error_json = ?, updated_at = ?
-                WHERE status = 'running' AND attempts >= ?
+                SET status = 'failed', error_json = ?, updated_at = ?, lease_owner = NULL, lease_expires_at = NULL
+                WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ? AND attempts >= ?
                 """,
-                (json.dumps({"code": "UPSTREAM_ERROR", "message": "Job bi gian doan khi server restart"}), now, JOB_MAX_ATTEMPTS),
+                (
+                    json.dumps({"code": "UPSTREAM_ERROR", "message": "Job mất lease và hết số lần thử"}),
+                    now,
+                    now,
+                    max_attempts,
+                ),
             )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
 
-    def get_idempotent_job(self, api_key_hash: str, idem_key: str) -> str | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT job_id FROM idempotency WHERE api_key_hash = ? AND idem_key = ?",
-                (api_key_hash, idem_key),
-            ).fetchone()
-        return row["job_id"] if row else None
-
-    def save_idempotency(self, api_key_hash: str, idem_key: str, job_id: str) -> None:
-        with self._lock, self._connect() as conn:
+    def cleanup_expired(self, batch_size: int = 100) -> None:
+        now = time.time()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "DELETE FROM cache WHERE cache_key IN (SELECT cache_key FROM cache WHERE expires_at < ? LIMIT ?)",
+                (now, batch_size),
+            )
+            expired_jobs = [
+                row["job_id"]
+                for row in conn.execute("SELECT job_id FROM jobs WHERE expires_at < ? LIMIT ?", (now, batch_size))
+            ]
+            if expired_jobs:
+                conn.executemany("DELETE FROM jobs WHERE job_id = ?", [(job_id,) for job_id in expired_jobs])
+                conn.executemany("DELETE FROM idempotency WHERE job_id = ?", [(job_id,) for job_id in expired_jobs])
             conn.execute(
                 """
-                INSERT OR IGNORE INTO idempotency(api_key_hash, idem_key, job_id, created_at)
-                VALUES (?, ?, ?, ?)
-                """,
-                (api_key_hash, idem_key, job_id, time.time()),
+                DELETE FROM idempotency
+                WHERE job_id NOT IN (SELECT job_id FROM jobs)
+                """
             )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def stats(self) -> dict:
+        now = time.time()
+        conn = self._connect()
+        try:
+            queued = conn.execute("SELECT COUNT(*) AS n FROM jobs WHERE status = 'queued'").fetchone()["n"]
+            running = conn.execute("SELECT COUNT(*) AS n FROM jobs WHERE status = 'running'").fetchone()["n"]
+            oldest = conn.execute(
+                "SELECT MIN(created_at) AS t FROM jobs WHERE status = 'queued'"
+            ).fetchone()["t"]
+        finally:
+            conn.close()
+        return {
+            "queue_depth": queued,
+            "running_jobs": running,
+            "oldest_queued_age_seconds": None if oldest is None else max(0, int(now - oldest)),
+        }
+
+    def ping(self) -> bool:
+        conn = self._connect()
+        try:
+            conn.execute("SELECT 1").fetchone()
+            return True
+        finally:
+            conn.close()

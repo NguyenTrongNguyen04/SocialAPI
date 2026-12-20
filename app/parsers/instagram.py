@@ -1,7 +1,7 @@
 import re
 from urllib.parse import urlsplit
 
-from app.htmlutil import extract_json_blobs, meta_content, nested_count, parse_count, walk
+from app.htmlutil import extract_json_blobs, meta_content, nested_count, parse_count, parse_duration, walk
 from app.parsers.common import ParsedPost
 from app.timeutil import to_utc_iso
 
@@ -174,7 +174,7 @@ def _fill_instagram_metadata(result: ParsedPost, node: dict) -> None:
     elif node.get("media_type") == 2 or node.get("is_video") is True:
         result.content_type = "video"
         result.image_count = 0
-        result.video_duration_seconds = parse_count(node.get("video_duration"))
+        result.video_duration_seconds = parse_duration(node.get("video_duration"))
     elif node.get("media_type") == 1:
         result.content_type = "image"
         result.image_count = 1

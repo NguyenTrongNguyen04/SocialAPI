@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import logging
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -9,14 +10,19 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.config import load_settings
+from app.attempts import AttemptBudget, reset_attempt_budget, set_attempt_budget
+from app.coordinator import Coalescer, ConcurrencyCoordinator
+from app.deadline import Deadline, reset_deadline, set_deadline
 from app.errors import ApiError
 from app.fetchers import fetch_for_platform
 from app.jobs import JobWorker, read_job, submit_job
+from app.runtime_config import load_runtime_config
 from app.schemas import MetricsRequest
 from app.service import resolve_post
 from app.store import Store
 
 FetchPage = Callable[[str, str], tuple[str, str]]
+logging.basicConfig(level=logging.INFO)
 
 
 class UTF8JSONResponse(JSONResponse):
@@ -55,13 +61,25 @@ def create_app(
         "threads": settings.threads_cookie if settings else "",
         "linkedin": settings.linkedin_cookie if settings else "",
     }
+    runtime = load_runtime_config()
 
     def default_fetch(platform: str, url: str) -> tuple[str, str]:
         return fetch_for_platform(platform, url, cookies)
 
     fetcher = fetch_page or default_fetch
     store = Store(Path(data_dir or (settings.data_dir if settings else "data")) / "socialapi.db")
-    worker = JobWorker(store, fetcher)
+    coordinator = ConcurrencyCoordinator(
+        runtime.global_concurrency,
+        {
+            "facebook": runtime.facebook_concurrency,
+            "tiktok": runtime.tiktok_concurrency,
+            "instagram": runtime.instagram_concurrency,
+            "threads": runtime.threads_concurrency,
+            "linkedin": runtime.linkedin_concurrency,
+        },
+    )
+    coalescer = Coalescer()
+    worker = JobWorker(store, fetcher, coordinator=coordinator, coalescer=coalescer, config=runtime)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -77,6 +95,8 @@ def create_app(
         default_response_class=UTF8JSONResponse,
         lifespan=lifespan,
     )
+    app.state.worker = worker
+    app.state.store = store
 
     @app.exception_handler(ApiError)
     async def handle_api_error(_request: Request, exc: ApiError):
@@ -91,16 +111,43 @@ def create_app(
     def health():
         return {"ok": True}
 
+    @app.get("/health/ready")
+    @app.get("/ready")
+    def ready():
+        db_ok = store.ping()
+        worker_ok = worker.alive() if start_worker else True
+        ok = db_ok and worker_ok
+        return JSONResponse(
+            status_code=200 if ok else 503,
+            content={
+                "ok": ok,
+                "database": db_ok,
+                "worker": worker_ok,
+                "queue": store.stats(),
+                "worker_heartbeat_at": worker.last_heartbeat_at,
+                "last_success_at": worker.last_success_at,
+            },
+        )
+
     @app.post("/v1/posts/metrics")
     def post_metrics(payload: MetricsRequest, x_api_key: str | None = Header(default=None)):
         _check_api_key(x_api_key, api_key)
-        return resolve_post(
-            payload.url,
-            fetcher,
-            store=store,
-            max_age_seconds=payload.max_age_seconds,
-            refresh=payload.refresh,
-        )
+        deadline = Deadline(runtime.job_budget_seconds)
+        token = set_deadline(deadline)
+        attempt_token = set_attempt_budget(AttemptBudget(runtime.job_max_attempts))
+        try:
+            return resolve_post(
+                payload.url,
+                fetcher,
+                store=store,
+                max_age_seconds=payload.max_age_seconds,
+                refresh=payload.refresh,
+                coordinator=coordinator,
+                coalescer=coalescer,
+            )
+        finally:
+            reset_attempt_budget(attempt_token)
+            reset_deadline(token)
 
     @app.post("/v1/jobs/posts/metrics", status_code=202)
     def submit_metrics_job(

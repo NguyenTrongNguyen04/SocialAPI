@@ -84,7 +84,7 @@ def test_parse_facebook_reel_matches_video_id_and_reel_metrics():
 def test_parse_facebook_permalink_when_url_pfbid_differs_from_story():
     result = parse_facebook(
         read_fixture("facebook_pfbid_mismatch.html"),
-        "https://www.facebook.com/sang.phan.249/posts/pfbidURLDIFFERENT",
+        "https://www.facebook.com/sang.phan.249/posts/pfbidMAPPED",
     )
     assert result.content.startswith('Sau AI Thực chiến, tôi là "AI"?')
     assert result.reactions == 1
@@ -118,7 +118,7 @@ def test_parse_threads_post_matches_shortcode_and_metrics():
 def test_parse_linkedin_post_content_and_metrics():
     result = parse_linkedin(
         read_fixture("linkedin_post.html"),
-        "https://www.linkedin.com/posts/example",
+        "https://www.linkedin.com/feed/update/urn:li:activity:555/",
     )
     assert result.content == "Bai LinkedIn mau ve AI Thuc chien"
     assert result.reactions == 12

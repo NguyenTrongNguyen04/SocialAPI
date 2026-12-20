@@ -1,0 +1,7 @@
+# Direct runtime and test dependencies pinned for reproducible installs.
+fastapi==0.136.3
+uvicorn==0.34.0
+curl_cffi==0.17.0
+python-dotenv==1.2.2
+pytest==9.0.3
+httpx==0.28.1

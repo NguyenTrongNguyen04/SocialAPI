@@ -118,17 +118,32 @@ def _story_haystack(node: dict) -> str:
             str(node.get("url") or ""),
             str(node.get("post_id") or ""),
             str(node.get("video_id") or node.get("videoId") or ""),
+            str(node.get("share_pfbid") or ""),
         ]
     )
 
 
-def _story_matches_url(node: dict, url: str) -> bool:
+def _story_tokens(node: dict) -> set[str]:
+    tokens: set[str] = set()
     haystack = _story_haystack(node)
-    pfbid_ids = PFBID_RE.findall(url or "")
-    if pfbid_ids and any(pfbid in haystack for pfbid in pfbid_ids):
-        return True
-    reel_ids = REEL_ID_RE.findall(url or "")
-    return bool(reel_ids) and any(reel_id in haystack for reel_id in reel_ids)
+    tokens.update(PFBID_RE.findall(haystack))
+    tokens.update(REEL_ID_RE.findall(haystack))
+    tokens.update(re.findall(r"/posts/([^/?#\s]+)", haystack))
+    for key in ("post_id", "video_id", "videoId"):
+        value = node.get(key)
+        if value is not None and str(value) and not str(value).startswith("ZmVlZGJhY2s6"):
+            tokens.add(str(value))
+    decoded = _decode_fb_id(str(node.get("id") or ""))
+    tokens.update(re.findall(r"\d{5,}", decoded))
+    return tokens
+
+
+def _story_matches_url(node: dict, url: str) -> bool:
+    tokens = _story_tokens(node)
+    requested = set(PFBID_RE.findall(url or ""))
+    requested.update(REEL_ID_RE.findall(url or ""))
+    requested.update(re.findall(r"/posts/([^/?#]+)", url or ""))
+    return bool(requested and tokens and requested & tokens)
 
 
 def parse_facebook(page: str, url: str) -> ParsedPost:
@@ -170,33 +185,28 @@ def parse_facebook(page: str, url: str) -> ParsedPost:
         if _story_matches_url(node, url):
             chosen_text, chosen_feedback, chosen_node = text, feedback_id, node
             break
-    if chosen_text is None:
+    url_has_identity = bool(PFBID_RE.search(url or "") or REEL_ID_RE.search(url or "") or re.search(r"/posts/([^/?#]+)", url or ""))
+    if chosen_text is None and not url_has_identity:
         normalized_title = _normalize_text(title)
         for node, text, feedback_id in stories:
             snippet = _normalize_text(text)[:40]
             if snippet and snippet in normalized_title:
                 chosen_text, chosen_feedback, chosen_node = text, feedback_id, node
                 break
-    if chosen_text is None and stories and not REEL_ID_RE.search(url or ""):
-        for node, text, feedback_id in stories:
-            if node.get("post_id"):
-                chosen_text, chosen_feedback, chosen_node = text, feedback_id, node
-                break
-    if chosen_text is None and stories and not REEL_ID_RE.search(url or "") and not PFBID_RE.search(url or ""):
+    if chosen_text is None and stories and not url_has_identity:
         chosen_text, chosen_feedback, chosen_node = stories[0][1], stories[0][2], stories[0][0]
 
     if chosen_text is not None:
         result.content = chosen_text
         if isinstance(chosen_node, dict):
-            post_id = chosen_node.get("post_id") or chosen_node.get("id")
-            if post_id is not None:
+            tokens = _story_tokens(chosen_node)
+            post_id = chosen_node.get("post_id") or chosen_node.get("video_id") or chosen_node.get("videoId")
+            if post_id is not None and not str(post_id).startswith("ZmVlZGJhY2s6"):
                 result.post_id = str(post_id)
-                result.identity_tokens.add(str(post_id))
-            for token in PFBID_RE.findall(_story_haystack(chosen_node)):
-                result.identity_tokens.add(token)
-            reel_ids = REEL_ID_RE.findall(_story_haystack(chosen_node))
-            result.identity_tokens.update(reel_ids)
-            result.matched = _story_matches_url(chosen_node, url) or bool(result.identity_tokens)
+            elif tokens:
+                result.post_id = sorted(tokens)[0]
+            result.identity_tokens.update(tokens)
+            result.matched = _story_matches_url(chosen_node, url)
             result.published_at = to_utc_iso(chosen_node.get("creation_time") or chosen_node.get("publish_time"))
             actors = chosen_node.get("actors")
             actor = actors[0] if isinstance(actors, list) and actors and isinstance(actors[0], dict) else None

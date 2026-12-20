@@ -1,9 +1,10 @@
-import threading
 import time
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
 
+from app.coordinator import Coalescer
+from app.deadline import current_deadline
 from app.detector import detect_platform
 from app.errors import ApiError
 from app.identity import extract_identity, identities_overlap
@@ -31,8 +32,6 @@ PARSERS = {
 }
 
 FetchPage = Callable[[str, str], tuple[str, str]]
-_INFLIGHT: dict[str, threading.Event] = {}
-_INFLIGHT_LOCK = threading.Lock()
 
 
 def _iso_from_epoch(value: float) -> str:
@@ -87,17 +86,16 @@ def _verify_match(platform: str, request_url: str, canonical_url: str, parsed: P
     if requested.known():
         if identities_overlap(requested, tokens):
             return
-        # Facebook share/permalink aliases can differ; require canonical identity overlap instead.
-        if platform == "facebook" and canonical.known() and identities_overlap(canonical, tokens):
-            return
-        if platform == "facebook" and parsed.matched and canonical_url != request_url:
+        # Share/permalink aliases are accepted only when the resolved canonical ID matches the parsed object.
+        if canonical.known() and identities_overlap(canonical, tokens) and canonical_url.rstrip("/") != request_url.rstrip("/"):
             return
         raise ApiError("POST_MISMATCH", "Không đủ bằng chứng khớp đúng bài viết được yêu cầu")
 
-    if canonical.known() and tokens and not identities_overlap(canonical, tokens):
+    if canonical.known():
+        if identities_overlap(canonical, tokens):
+            return
         raise ApiError("POST_MISMATCH", "Không đủ bằng chứng khớp đúng bài viết được yêu cầu")
-    if not parsed.matched and not tokens:
-        raise ApiError("POST_MISMATCH", "Không đủ bằng chứng khớp đúng bài viết được yêu cầu")
+    raise ApiError("POST_MISMATCH", "Không đủ bằng chứng khớp đúng bài viết được yêu cầu")
 
 
 def fetch_and_parse(url: str, fetch_page: FetchPage) -> dict:
@@ -142,63 +140,104 @@ def resolve_post(
     store: Store | None = None,
     max_age_seconds: int | None = None,
     refresh: bool = False,
+    coordinator=None,
+    coalescer: Coalescer | None = None,
 ) -> dict:
     detected = detect_platform(url)
     max_age = DEFAULT_MAX_AGE_SECONDS if max_age_seconds is None else max(0, max_age_seconds)
+    bypass_cache = refresh or max_age == 0
     key = _cache_key(detected.platform, detected.url)
 
-    if store and not refresh and max_age > 0:
+    def cached_success(cached: dict) -> dict | None:
+        age = max(0, int(time.time() - cached["fetched_at"]))
+        if cached["kind"] != "success" or age > max_age or max_age == 0:
+            return None
+        payload = dict(cached["payload"])
+        payload["meta"] = dict(payload.get("meta") or {})
+        payload["meta"]["cached"] = True
+        payload["meta"]["cache_age_seconds"] = age
+        payload["meta"]["served_at"] = utc_now_iso()
+        payload["meta"]["fetched_at"] = _iso_from_epoch(cached["fetched_at"])
+        payload["meta"]["request_id"] = uuid.uuid4().hex
+        return payload
+
+    if store and not bypass_cache:
         cached = store.get_cache(key)
-        if cached and cached["kind"] == "success":
-            age = max(0, int(time.time() - cached["fetched_at"]))
-            if age <= max_age:
-                payload = dict(cached["payload"])
-                payload["meta"] = dict(payload.get("meta") or {})
-                payload["meta"]["cached"] = True
-                payload["meta"]["cache_age_seconds"] = age
-                payload["meta"]["served_at"] = utc_now_iso()
-                payload["meta"]["fetched_at"] = _iso_from_epoch(cached["fetched_at"])
-                payload["meta"]["request_id"] = uuid.uuid4().hex
-                return payload
+        if cached:
+            if cached["kind"] == "success":
+                payload = cached_success(cached)
+                if payload:
+                    return payload
+            elif cached["kind"] == "error":
+                error = cached["payload"]
+                raise ApiError(error["code"], error["message"])
 
-    owner = False
-    event = None
-    with _INFLIGHT_LOCK:
-        event = _INFLIGHT.get(key)
-        if event is None:
-            event = threading.Event()
-            _INFLIGHT[key] = event
-            owner = True
+    coalescer = coalescer or Coalescer()
+    owner, event = coalescer.begin(key)
+    deadline = current_deadline()
+    wait_timeout = deadline.remaining() if deadline else 180
     if not owner:
-        event.wait(timeout=180)
-        if store:
+        event.wait(timeout=max(0.1, wait_timeout))
+        shared = coalescer.result(key)
+        if shared:
+            kind, value = shared
+            if kind == "error":
+                raise value
+            payload = dict(value)
+            payload["meta"] = dict(payload.get("meta") or {})
+            payload["meta"]["served_at"] = utc_now_iso()
+            payload["meta"]["request_id"] = uuid.uuid4().hex
+            if store and not bypass_cache:
+                cached = store.get_cache(key)
+                if cached and cached["kind"] == "success":
+                    refreshed = cached_success(cached)
+                    if refreshed:
+                        return refreshed
+                    raise ApiError("UPSTREAM_ERROR", "Cache sau khi chờ đã vượt max_age_seconds")
+            return payload
+        if store and not bypass_cache:
             cached = store.get_cache(key)
+            if cached and cached["kind"] == "error":
+                raise ApiError(cached["payload"]["code"], cached["payload"]["message"])
             if cached and cached["kind"] == "success":
-                age = max(0, int(time.time() - cached["fetched_at"]))
-                payload = dict(cached["payload"])
-                payload["meta"] = dict(payload.get("meta") or {})
-                payload["meta"]["cached"] = True
-                payload["meta"]["cache_age_seconds"] = age
-                payload["meta"]["served_at"] = utc_now_iso()
-                payload["meta"]["fetched_at"] = _iso_from_epoch(cached["fetched_at"])
-                payload["meta"]["request_id"] = uuid.uuid4().hex
-                return payload
-        return fetch_and_parse(url, fetch_page)
+                payload = cached_success(cached)
+                if payload:
+                    return payload
+        raise ApiError("UPSTREAM_ERROR", "Tác vụ gộp không trả kết quả")
 
+    acquired = False
+    finished = False
     try:
+        if deadline:
+            deadline.check()
+        if coordinator is not None:
+            timeout = deadline.remaining() if deadline else None
+            if not coordinator.acquire(detected.platform, timeout=timeout):
+                raise ApiError("UPSTREAM_ERROR", "Hết ngân sách thời gian khi chờ slot xử lý")
+            acquired = True
         try:
             payload = fetch_and_parse(url, fetch_page)
         except ApiError as exc:
             if store:
-                ttl = TRANSIENT_TTL_SECONDS if exc.code in {"UPSTREAM_ERROR", "PARSE_FAILED"} else INACCESSIBLE_TTL_SECONDS
-                store.set_cache(key, "error", {"code": exc.code, "message": exc.message}, ttl)
+                existing = store.get_cache(key)
+                if not existing or existing["kind"] != "success":
+                    ttl = TRANSIENT_TTL_SECONDS if exc.code in {"UPSTREAM_ERROR", "PARSE_FAILED"} else INACCESSIBLE_TTL_SECONDS
+                    store.set_cache(key, "error", {"code": exc.code, "message": exc.message}, ttl)
+            coalescer.finish(key, "error", exc)
+            finished = True
             raise
         if store:
             fetched_at = store.set_cache(key, "success", payload, SUCCESS_TTL_SECONDS)
             payload["meta"]["fetched_at"] = _iso_from_epoch(fetched_at)
             payload["meta"]["served_at"] = payload["meta"]["fetched_at"]
+        coalescer.finish(key, "success", payload)
+        finished = True
         return payload
+    except Exception as exc:
+        if not finished:
+            error = exc if isinstance(exc, ApiError) else ApiError("UPSTREAM_ERROR", "Không xử lý được bài viết")
+            coalescer.finish(key, "error", error)
+        raise
     finally:
-        event.set()
-        with _INFLIGHT_LOCK:
-            _INFLIGHT.pop(key, None)
+        if acquired and coordinator is not None:
+            coordinator.release(detected.platform)

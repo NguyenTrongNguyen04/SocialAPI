@@ -14,33 +14,41 @@ META_RE_SWAP = re.compile(
 )
 
 
-def parse_count(value: Any) -> int | None:
+def parse_count(value: Any, locale: str | None = None) -> int | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, int):
         return value if value >= 0 else None
     if isinstance(value, float):
-        return int(value) if value >= 0 else None
+        if value != value or value in (float("inf"), float("-inf")) or value < 0 or not value.is_integer():
+            return None
+        return int(value)
     if not isinstance(value, str):
         return None
-    text = value.strip().lower().replace(" ", "")
-    if not text:
+    text = value.strip()
+    if not text or re.search(r"[kKmM]$", text):
         return None
-    multiplier = 1
-    if text.endswith("k"):
-        multiplier = 1_000
-        text = text[:-1]
-    elif text.endswith("m"):
-        multiplier = 1_000_000
-        text = text[:-1]
-    text = text.replace(",", "")
-    try:
-        number = float(text)
-    except ValueError:
-        digits = re.sub(r"[^\d]", "", value)
-        return int(digits) if digits else None
-    result = int(number * multiplier)
-    return result if result >= 0 else None
+    if re.fullmatch(r"\d+", text):
+        return int(text)
+    if locale == "en-US" and re.fullmatch(r"\d{1,3}(,\d{3})+", text):
+        return int(text.replace(",", ""))
+    if locale == "vi-VN" and re.fullmatch(r"\d{1,3}(\.\d{3})+", text):
+        return int(text.replace(".", ""))
+    return None
+
+
+def parse_duration(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")) or value < 0:
+            return None
+        return int(value)
+    if isinstance(value, str) and re.fullmatch(r"\d+", value.strip()):
+        return int(value.strip())
+    return None
 
 
 def extract_json_blobs(page: str) -> list[Any]:

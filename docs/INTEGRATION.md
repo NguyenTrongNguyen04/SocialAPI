@@ -10,7 +10,10 @@ https://socialapi.go.altare.global
 
 ```text
 GET /health
+GET /health/ready
 ```
+
+`/health` là liveness. `/health/ready` là readiness: database mở được và worker job đang chạy. Nếu worker chết, readiness trả HTTP 503.
 
 ## Xác thực
 
@@ -112,7 +115,7 @@ Các field cũ vẫn còn: `ok`, `platform`, `url`, `canonical_url`, `content`, 
 | `metrics.comments` | Có, đã kiểm chứng | Có, đã kiểm chứng | Có, đã kiểm chứng | Có, đã kiểm chứng | Có, đã kiểm chứng một phần |
 | `metrics.shares` | Có, đã kiểm chứng | Có, đã kiểm chứng | Thường `null` | Có, đã kiểm chứng | Thường `null` |
 | `metrics.views` | Thường `null` | Có, đã kiểm chứng | Chỉ khi trang có view/play count | Thường `null` | Thường `null` |
-| `post_id` | Có khi parse được story | Có, đã kiểm chứng | Có shortcode | Có shortcode | Có khi URL/trang chứa activity id |
+| `post_id` | Có khi parse được story khớp ID | Có, đã kiểm chứng | Có shortcode | Có shortcode | Có khi URL chứa activity/ugcPost/share id và JSON gắn đúng bài |
 | `published_at` | Thường `null` | Có nếu có `createTime` | Có nếu có `taken_at` | Có nếu có `taken_at` | Thường `null` |
 | `content_type` | Thường `unknown` | Có với video/ảnh | Có nếu có `media_type` | Thường `text` hoặc `unknown` | Thường `unknown` |
 | `video_duration_seconds` | Thường `null` | Có với video | Có nếu có `video_duration` | Thường `null` | Thường `null` |
@@ -121,18 +124,24 @@ Các field cũ vẫn còn: `ok`, `platform`, `url`, `canonical_url`, `content`, 
 | `visibility` | `public` khi đọc được bài | `public`/`private` khi có bằng chứng | `public` khi đọc được bài | `public` khi đọc được bài | `public` khi đọc được bài |
 
 Ghi chú kiểm chứng:
-- TikTok, Facebook, Instagram, Threads đã gọi live thành công trên local và/hoặc production.
-- LinkedIn lấy được một số bài công khai, nhưng fetch có thể lỗi `UPSTREAM_ERROR` khi kết nối SSL bị ngắt.
+- Các lần gọi live trước đó từng lấy được TikTok, Facebook, Instagram, Threads và một phần LinkedIn.
+- Đợt nâng độ ổn định này **chưa** chạy lại live benchmark. Không dùng `ok: true` để kết luận đúng bài trên nền tảng thật.
+- LinkedIn fetch vẫn có thể lỗi `UPSTREAM_ERROR` khi kết nối SSL bị ngắt.
 - Field `null` phải được hệ thống tích hợp chấp nhận. Không suy ra giá trị mặc định.
+- Count rút gọn như `1.2K` trả `null`. Không mở rộng thành số chính xác.
 
 ## Đối chiếu đúng bài
 
 - Link share và link rút gọn được resolve trước khi parse.
 - API đối chiếu ID/shortcode của bài yêu cầu với dữ liệu parse được.
-- Facebook phân biệt post ID/`pfbid` và Reel/video ID.
-- Không lấy bài share kèm, bài gợi ý hoặc bài đầu profile/nhóm nếu không khớp.
+- Facebook phân biệt post ID, `pfbid`, Reel/video ID và feedback ID.
+- Alias/share URL chỉ được chấp nhận khi chuỗi redirect hoặc metadata gắn được với đúng đối tượng.
+- Không lấy bài share kèm, bài gợi ý, bài ghim, bình luận hoặc bài đầu profile/nhóm nếu không khớp.
+- Caption và metrics phải thuộc cùng bài đã xác minh. Không trộn caption bài này với số liệu bài khác.
+- `parsed.matched` không phải bằng chứng độc lập nếu chỉ vì HTML có một `post_id` bất kỳ.
 - Nếu không đủ bằng chứng khớp bài, trả `POST_MISMATCH` và không xuất số liệu bài khác.
-- `canonical_url` là URL sau khi resolve/fetch, không chỉ echo URL đầu vào khi chưa xác định được bài.
+- `canonical_url` là URL sau khi resolve/fetch. Không tin `canonical_url` vô điều kiện.
+- LinkedIn nhận `/posts/<slug>-activity-<id>-<suffix>`, `/feed/update/urn:li:activity:<id>/`, dạng percent-encoded, cùng `ugcPost`/`share` khi URL chứa URN đó. ID chỉ xuất hiện trong HTML/navigation thì chưa đủ để xác minh.
 
 ## Endpoint async
 
@@ -220,52 +229,60 @@ Khi thất bại, lỗi nằm ở `error` cấp job, không nằm trong `result`
 
 ### Ngân sách timeout và retry
 
-Các mốc hiện tại là **theo từng lần thử**, không phải tổng thời gian của cả job.
+- Ngân sách xử lý mặc định của một job là **180 giây**, tính từ lần bắt đầu xử lý đầu tiên.
+- Ngân sách gồm fetch, redirect, retry, backoff, chờ coalescing và parse.
+- Thời gian nằm chờ hàng đợi được đo riêng bằng `queue_wait_ms`, không tính vào 180 giây xử lý.
+- Mỗi request mạng chỉ dùng phần ngân sách còn lại. Hết deadline thì không gọi upstream tiếp.
+- Mỗi job tối đa 3 lần thử. Trong một lần thử, fetcher không còn vòng retry lồng nhau. TikTok và LinkedIn đổi kiểu giả lập trình duyệt theo số lần thử của job, không retry ngay trong cùng lần thử.
+- Retry chỉ áp dụng cho lỗi tạm thời `UPSTREAM_ERROR` và `PARSE_FAILED`, với exponential backoff và jitter.
+- Không retry `POST_MISMATCH`, `LOGIN_REQUIRED`, `POST_NOT_FOUND`, `UNSUPPORTED_URL`, `INVALID_URL`, `UNAUTHORIZED`.
+- Worker không ngủ trong lúc backoff. Job được trả về `queued` với `next_attempt_at`, worker xử lý job khác.
+- Response được đọc theo stream và dừng khi vượt 8 MiB sau giải nén.
+- Client Vercel nên submit job, lưu `job_id`, rồi poll ở invocation sau. Không giữ một request đồng bộ chờ hết 180 giây nếu nền tảng chậm.
 
-- Fetch trang thường: timeout 20 giây mỗi request HTTP.
-- LinkedIn: timeout 30 giây mỗi request HTTP, có retry nội bộ khi lỗi kết nối.
-- TikTok: có retry nội bộ khi bị chặn tạm thời.
-- Job timeout: 180 giây **cho mỗi lần thử job**. Mốc này được kiểm tra sau khi lần thử kết thúc, không cắt ngang request đang chạy.
-- Job tối đa 3 lần thử nếu lỗi là `UPSTREAM_ERROR` hoặc `PARSE_FAILED`.
-- Tổng thời gian xấu nhất có thể vượt 180 giây vì gồm nhiều lần thử và retry fetch bên trong.
-- Client nên poll tối đa khoảng 10 phút rồi coi job là quá hạn phía client. Job vẫn có thể tiếp tục phía server cho đến khi thành công, thất bại, hoặc hết hạn lưu 24 giờ.
+### Concurrency
 
-### Giới hạn tải hiện tại
+SocialAPI **không** áp rate limit, quota theo API key, hay HTTP 429.
 
-Hiện API **chưa có** rate limit theo API key.
+Có giới hạn concurrency nội bộ để bảo vệ tài nguyên. Request vượt số slot sẽ **chờ**, không bị từ chối vì quota.
 
-| Hạng mục | Giới hạn hiện tại |
-|---|---|
-| Worker job | 1 job chạy tại một thời điểm |
-| Hàng chờ job | Không giới hạn cứng |
-| Request đồng bộ | Không giới hạn concurrency phía server |
-| Rate limit | Chưa có |
-| Giới hạn `refresh` | Chưa có |
-| Độ dài hàng chờ / số job tối đa | Chưa có |
+| Hạng mục | Mặc định | Lý do |
+|---|---|---|
+| Global concurrency | 4 | Đủ cho batch nội bộ, tránh mở quá nhiều phiên giả lập trình duyệt cùng lúc |
+| Facebook | 2 | Trang nặng, nhưng thường ổn định hơn TikTok/LinkedIn |
+| TikTok | 1 | Dễ bị WAF nếu gọi song song |
+| Instagram | 2 | |
+| Threads | 2 | |
+| LinkedIn | 1 | Kết nối dễ bị ngắt nếu gọi dày |
+| Hàng chờ job | Không giới hạn cứng | |
+| Rate limit / 429 | Không có | |
 
-Khuyến nghị cho hệ thống tích hợp:
-- Không gửi quá 1 request đồng bộ cùng lúc cho mỗi nền tảng dễ bị chặn như TikTok và LinkedIn.
-- Dùng job async cho batch.
-- Poll mỗi 2 giây.
-- Không refresh hàng loạt nếu cache còn hạn.
+Không giới hạn rate không có nghĩa là năng lực xử lý vô hạn. Throughput thực tế phụ thuộc nền tảng, cookie, concurrency và độ trễ upstream.
+
+Endpoint đồng bộ và async dùng chung coordinator concurrency.
 
 ### Độ bền SQLite
 
-- File dữ liệu: `data/socialapi.db`.
-- Restart process trên cùng instance: cache và job còn, nếu file không bị xóa.
-- Redeploy từ GitHub trên Altare: **không được cam kết** giữ `data/socialapi.db`. Mỗi lần deploy build lại từ commit, file runtime có thể mất.
-- Vì vậy cache và job chỉ nên xem là tối ưu trong một lần chạy, không phải kho dữ liệu lâu dài.
-- Hệ thống tích hợp phải lưu `job_id` và kết quả đã lấy. Nếu poll gặp `JOB_NOT_FOUND` sau redeploy, hãy submit lại.
-- Muốn bền qua redeploy thì cần ổ đĩa bền hoặc database ngoài. Bản hiện tại chưa có.
+- File dữ liệu: `DATA_DIR/socialapi.db`, mặc định `data/socialapi.db`.
+- SQLite phù hợp **một instance** gắn persistent volume.
+- Nhiều replica với ổ đĩa riêng **không** chia sẻ hàng đợi, cache hay idempotency. Không tuyên bố an toàn phân tán.
+- Restart process trên cùng volume: cache, job và idempotency còn.
+- Redeploy không có persistent volume: file runtime có thể mất. Client phải lưu `job_id` và kết quả; nếu `JOB_NOT_FOUND` thì submit lại.
+- Chi tiết volume, backup, restore, rollback: [docs/OPERATIONS.md](OPERATIONS.md).
 
 ### Hành vi job
 
-- Job timeout và retry như mục ngân sách ở trên.
-- Kết quả job giữ 24 giờ, nếu file SQLite còn.
-- `Idempotency-Key` giúp client retry submit mà không tạo job trùng, trong phạm vi cùng API key và chỉ khi job cũ còn trong store.
-- `job_id` không thay cho xác thực. Poll phải gửi `X-API-Key`, và chỉ đọc được job của key đó.
-- Restart process: job `running` được đưa lại `queued` nếu chưa hết số lần thử và file SQLite còn.
-- Client ngắt kết nối không hủy job đã submit. Client poll lại bằng `job_id`.
+- Vòng đời: `queued` → `running` → `succeeded` hoặc `failed`. Lỗi tạm thời có thể quay lại `queued` để retry.
+- Claim dùng lease, owner token và heartbeat. Chỉ một worker/process được giữ một job tại một thời điểm.
+- Worker mất lease không được ghi đè kết quả.
+- Khởi động thêm worker chỉ phục hồi job hết lease, không requeue job đang chạy hợp lệ.
+- Kết quả job giữ 24 giờ nếu file SQLite còn.
+- `Idempotency-Key` tạo job và liên kết idempotency trong một transaction.
+- Cùng API key + cùng key + cùng payload trả đúng một job.
+- Cùng key nhưng payload khác trả `IDEMPOTENCY_CONFLICT`.
+- Nếu job gắn với key đã hết hạn 24 giờ, key được dùng lại cho job mới.
+- `job_id` không thay cho xác thực. Poll phải gửi `X-API-Key`.
+- Client ngắt kết nối không hủy job đã submit.
 - Endpoint đồng bộ vẫn chạy trực tiếp, không bắt buộc dùng job.
 
 ## Cache
@@ -274,10 +291,14 @@ Khuyến nghị cho hệ thống tích hợp:
 - Mặc định `max_age_seconds = 3600`, phù hợp cập nhật tương tác mỗi giờ.
 - `fetched_at` là thời điểm lấy dữ liệu gốc. Trả cache không đổi `fetched_at` thành thời gian hiện tại.
 - `cached` và `cache_age_seconds` cho biết dữ liệu có lấy từ cache hay không.
-- Request đồng thời cho cùng một bài được gộp, chỉ fetch một lần.
+- Negative cache được đọc khi còn TTL.
 - TTL lỗi tạm thời (`UPSTREAM_ERROR`, `PARSE_FAILED`): 60 giây.
 - TTL bài không truy cập được (`POST_NOT_FOUND`, `LOGIN_REQUIRED`, `POST_MISMATCH`): 10 phút.
-- `refresh: true` bỏ qua cache.
+- `refresh: true` hoặc `max_age_seconds=0` bỏ qua cả cache thành công lẫn negative cache.
+- Request đồng thời trong **cùng một process** cho cùng một bài được gộp. Waiter nhận cùng kết quả hoặc cùng lỗi với tác vụ chủ, không gọi upstream lại cùng lúc.
+- Coalescing **không** được bảo đảm xuyên process hoặc xuyên replica.
+- Nếu cache thành công còn hạn theo `max_age_seconds` sau khi chờ, waiter nhận cache đó. Không trả cache quá cũ chỉ vì đã chờ tác vụ khác.
+- Upstream lỗi không ghi đè bản ghi thành công bằng số 0 hoặc bằng lỗi.
 - Hiện không có giới hạn riêng cho số lần `refresh`. Client không nên refresh hàng loạt.
 
 ## Mã lỗi
@@ -291,6 +312,7 @@ Khuyến nghị cho hệ thống tích hợp:
 | `POST_MISMATCH` | 200 | Không |
 | `LOGIN_REQUIRED` | 200 | Không |
 | `JOB_NOT_FOUND` | 200 | Không |
+| `IDEMPOTENCY_CONFLICT` | 200 | Không, trừ khi đổi key hoặc payload |
 | `PARSE_FAILED` | 200 | Có thể 1 lần |
 | `UPSTREAM_ERROR` | 200 | Có |
 
@@ -318,3 +340,10 @@ while True:
         break
     time.sleep(2)
 ```
+
+Client Vercel:
+
+1. Invocation nộp bài: `POST /v1/jobs/posts/metrics`, lưu `job_id` vào DB của Ambassador.
+2. Kết thúc invocation, không chờ job xong.
+3. Invocation sau: `GET /v1/jobs/{job_id}` đến khi `succeeded` hoặc `failed`.
+4. Nếu gặp `JOB_NOT_FOUND` sau redeploy mất volume, submit lại với cùng `Idempotency-Key` chỉ khi chắc payload không đổi và job cũ đã hết hạn.
