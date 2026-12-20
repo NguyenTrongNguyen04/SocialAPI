@@ -72,30 +72,31 @@ def _response_from_parsed(detected_url: str, platform: str, canonical_url: str, 
             **meta,
             "partial": bool(missing),
             "missing_fields": missing,
+            "metric_sources": parsed.metric_sources,
         },
     }
 
 
-def _verify_match(platform: str, request_url: str, canonical_url: str, parsed: ParsedPost) -> None:
+def _verify_match(platform: str, request_url: str, canonical_url: str, parsed: ParsedPost) -> dict:
     requested = extract_identity(platform, request_url)
     canonical = extract_identity(platform, canonical_url)
     tokens = set(parsed.identity_tokens)
     if parsed.post_id:
         tokens.add(parsed.post_id)
-
-    if requested.known():
-        if identities_overlap(requested, tokens):
-            return
-        # Share/permalink aliases are accepted only when the resolved canonical ID matches the parsed object.
-        if canonical.known() and identities_overlap(canonical, tokens) and canonical_url.rstrip("/") != request_url.rstrip("/"):
-            return
+    target = requested if requested.known() else canonical
+    if platform == 'facebook':
+        tokens = parsed.object_ids.get('video', set()) if target.kind == 'video' else parsed.object_ids.get('post', set()) | parsed.object_ids.get('pfbid', set())
+    overlap = target.tokens & tokens
+    if not overlap:
         raise ApiError("POST_MISMATCH", "Không đủ bằng chứng khớp đúng bài viết được yêu cầu")
-
-    if canonical.known():
-        if identities_overlap(canonical, tokens):
-            return
-        raise ApiError("POST_MISMATCH", "Không đủ bằng chứng khớp đúng bài viết được yêu cầu")
-    raise ApiError("POST_MISMATCH", "Không đủ bằng chứng khớp đúng bài viết được yêu cầu")
+    return {
+        'verified': True,
+        'matched_on': 'requested' if requested.known() else 'resolved',
+        'matched_id': sorted(overlap)[0],
+        'matched_kind': target.kind,
+        'post_id_kind': parsed.post_id_kind or target.kind,
+        'objects': {key: sorted(values) for key, values in parsed.object_ids.items()} or {target.kind or 'post': sorted(tokens)},
+    }
 
 
 def fetch_and_parse(url: str, fetch_page: FetchPage) -> dict:
@@ -110,6 +111,9 @@ def fetch_and_parse(url: str, fetch_page: FetchPage) -> dict:
     if not parsed.has_data() and canonical_url != detected.url:
         parsed = PARSERS[detected.platform](html, detected.url)
 
+    if parsed.identity_mismatch:
+        raise ApiError('POST_MISMATCH', 'Không đủ bằng chứng khớp đúng bài viết được yêu cầu')
+
     if parsed.private and not parsed.has_data():
         raise ApiError("POST_NOT_FOUND", "Bài viết không ở chế độ công khai")
     if parsed.login_required and not parsed.has_data():
@@ -119,7 +123,7 @@ def fetch_and_parse(url: str, fetch_page: FetchPage) -> dict:
     if not parsed.has_data():
         raise ApiError("PARSE_FAILED", "Không đọc được nội dung hoặc số liệu bài viết")
 
-    _verify_match(detected.platform, detected.url, canonical_url, parsed)
+    identity = _verify_match(detected.platform, detected.url, canonical_url, parsed)
     if deadline:
         deadline.check()
     if not canonical_url:
@@ -137,6 +141,7 @@ def fetch_and_parse(url: str, fetch_page: FetchPage) -> dict:
             "served_at": fetched_at,
             "cached": False,
             "cache_age_seconds": 0,
+            "identity": identity,
         },
     )
 
@@ -150,6 +155,7 @@ def resolve_post(
     coordinator=None,
     coalescer: Coalescer | None = None,
     lease: tuple[str, str] | None = None,
+    retry: bool = False,
 ) -> dict:
     detected = detect_platform(url)
     max_age = DEFAULT_MAX_AGE_SECONDS if max_age_seconds is None else max(0, max_age_seconds)
@@ -176,7 +182,7 @@ def resolve_post(
                 payload = cached_success(cached)
                 if payload:
                     return payload
-            elif cached["kind"] == "error":
+            elif cached["kind"] == "error" and not retry:
                 error = cached["payload"]
                 raise ApiError(error["code"], error["message"])
 

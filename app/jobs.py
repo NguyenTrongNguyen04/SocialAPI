@@ -48,6 +48,8 @@ class JobWorker:
         self.last_success_at = None
         self.last_heartbeat_at = None
         self._claim_errors = 0
+        self._deadlines: set[Deadline] = set()
+        self._deadline_lock = threading.Lock()
 
     def start(self) -> None:
         self.store.recover_expired_leases(self.config.job_max_attempts)
@@ -59,8 +61,12 @@ class JobWorker:
     def stop(self) -> None:
         self._accepting = False
         self._stop.set()
+        with self._deadline_lock:
+            for deadline in self._deadlines:
+                deadline.cancel()
+        shutdown_end = time.monotonic() + 3
         for thread in self._threads:
-            thread.join(timeout=2)
+            thread.join(timeout=max(0, shutdown_end - time.monotonic()))
 
     def alive(self) -> bool:
         return bool(self._threads) and all(thread.is_alive() for thread in self._threads) and not self._stop.is_set()
@@ -73,11 +79,11 @@ class JobWorker:
                 self.store.recover_expired_leases(self.config.job_max_attempts)
                 job = self.store.claim_job(f'{self.owner}:{uuid.uuid4().hex}', self.config.job_lease_seconds)
                 self.last_heartbeat_at = time.time()
-                self._claim_errors = 0
                 if not job:
                     self.store.cleanup_expired(self.config.cleanup_batch_size)
                 else:
                     self._run(job)
+                self._claim_errors = 0
             except Exception:
                 self._claim_errors += 1
                 logger.exception("job claim failed")
@@ -119,6 +125,10 @@ class JobWorker:
                 self.coordinator.release(platform)
             return
         deadline = Deadline(remaining)
+        with self._deadline_lock:
+            self._deadlines.add(deadline)
+            if self._stop.is_set():
+                deadline.cancel()
         token = set_deadline(deadline)
         attempt_token = set_attempt_budget(AttemptBudget(self.config.job_max_attempts))
         job_attempt_token = set_job_attempt(job["attempts"])
@@ -147,6 +157,7 @@ class JobWorker:
                 coordinator=None,
                 coalescer=self.coalescer,
                 lease=(job['job_id'], owner),
+                retry=job['attempts'] > 1,
             )
             deadline.check()
             saved = self.store.finish_job(job["job_id"], owner, "succeeded", result=result)
@@ -171,6 +182,8 @@ class JobWorker:
         finally:
             heartbeat_stop.set()
             beat.join(timeout=1)
+            with self._deadline_lock:
+                self._deadlines.discard(deadline)
             reset_job_attempt(job_attempt_token)
             reset_attempt_budget(attempt_token)
             reset_deadline(token)
@@ -213,6 +226,10 @@ def read_job(store: Store, api_key: str, job_id: str) -> dict:
     if not job or job["api_key_hash"] != api_key_hash(api_key):
         raise ApiError("JOB_NOT_FOUND", "Không tìm thấy job")
     payload = {"ok": job["status"] == "succeeded", "job_id": job_id, "status": job["status"]}
+    elapsed = None
+    if job.get('processing_started_at') is not None and job['status'] in {'succeeded', 'failed'}:
+        elapsed = max(0, int((job['updated_at'] - job['processing_started_at']) * 1000))
+    payload['timing'] = {'queue_wait_ms': job.get('queue_wait_ms'), 'processing_elapsed_ms': elapsed, 'attempts': job['attempts']}
     if job["status"] == "succeeded" and job["result_json"]:
         payload["result"] = json.loads(job["result_json"])
     if job["status"] == "failed" and job["error_json"]:

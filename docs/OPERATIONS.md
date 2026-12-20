@@ -64,4 +64,12 @@ Không log API key, cookie, header xác thực, signed avatar URL, caption đầ
 
 ## Shutdown
 
-Khi process dừng, worker ngừng nhận job mới. Request HTTP đang chạy bị giới hạn bởi timeout còn lại của deadline, không dùng thread timeout rồi bỏ mặc luồng.
+Khi process dừng, worker ngừng nhận job mới và hủy deadline đang chạy. Production fetch/parse chạy trong child process; parent dừng và thu hồi child khi timeout, mất lease hoặc shutdown. Cleanup child có thể thêm tối đa khoảng2giây sau deadline; đây không phải giới hạn thời gian toàn bộ HTTP request, vì SQLite/admission cũng cần thời gian. Callback fetch tùy chỉnh chạy trong process phải tự tuân thủ deadline.
+
+## Process and migration requirements
+
+- Run exactly one application process (`uvicorn` without `--workers` or `--reload`) on a persistent local disk. SQLite lease transactions protect duplicate job ownership, but global concurrency and coalescing remain process-local. Multiple processes do not share admission limits.
+- The host must allow spawning/terminating child processes and provide writable private temporary storage. At default concurrency there can be four simultaneous inspection children in addition to the API process. Measure memory before increasing concurrency.
+- Migration adds columns before indexes. Existing legacy running jobs without leases are recovered; legacy idempotency records compare the stored request payload when no hash exists.
+- Readiness returns503 on database failure or a missing worker thread. Repeated claim/cleanup failures stop the worker group after five consecutive failures; restart after resolving the database problem.
+- Never copy live WAL/SHM files at separate times. Prefer SQLite `.backup` for online backups, or stop the application and checkpoint before making a filesystem copy.

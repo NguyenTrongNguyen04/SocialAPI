@@ -5,6 +5,9 @@ import re
 from app.htmlutil import extract_json_blobs, meta_content, nested_count, parse_count, walk
 from app.parsers.common import ParsedPost
 from app.timeutil import to_utc_iso
+from app.identity import extract_identity
+from app.detector import detect_platform
+from app.errors import ApiError
 
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 PFBID_RE = re.compile(r"pfbid[A-Za-z0-9]+")
@@ -123,27 +126,47 @@ def _story_haystack(node: dict) -> str:
     )
 
 
-def _story_tokens(node: dict) -> set[str]:
-    tokens: set[str] = set()
-    haystack = _story_haystack(node)
-    tokens.update(PFBID_RE.findall(haystack))
-    tokens.update(REEL_ID_RE.findall(haystack))
-    tokens.update(re.findall(r"/posts/([^/?#\s]+)", haystack))
+def _story_objects(node: dict) -> dict[str, set[str]]:
+    objects: dict[str, set[str]] = {}
+    def add(kind, value):
+        if value is not None and str(value):
+            objects.setdefault(kind, set()).add(str(value))
     for key in ("post_id", "video_id", "videoId"):
         value = node.get(key)
-        if value is not None and str(value) and not str(value).startswith("ZmVlZGJhY2s6"):
-            tokens.add(str(value))
+        if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).isdigit():
+            add('post' if key == 'post_id' else 'video', value)
+    for key in ('permalink_url', 'wwwURL', 'url'):
+        value = node.get(key)
+        if not isinstance(value, str):
+            continue
+        try:
+            if detect_platform(value).platform != 'facebook':
+                continue
+        except (ApiError, ValueError):
+            continue
+        identity = extract_identity('facebook', value)
+        for value_id in identity.tokens:
+            add('pfbid' if value_id.startswith('pfbid') else identity.kind or 'post', value_id)
+    wrapper = node.get('share_pfbid')
+    if isinstance(wrapper, str) and re.fullmatch(r'pfbid[A-Za-z0-9]+', wrapper):
+        add('pfbid', wrapper)
     decoded = _decode_fb_id(str(node.get("id") or ""))
-    tokens.update(re.findall(r"\d{5,}", decoded))
-    return tokens
+    # Known Reel story encoding. The actor ID before :VK: is NOT a post ID.
+    video = re.fullmatch(r'S:_I\d+:VK:(\d+)', decoded)
+    if video:
+        add('video', video.group(1))
+    return objects
+
+
+def _story_tokens(node: dict) -> set[str]:
+    return {value for values in _story_objects(node).values() for value in values}
 
 
 def _story_matches_url(node: dict, url: str) -> bool:
-    tokens = _story_tokens(node)
-    requested = set(PFBID_RE.findall(url or ""))
-    requested.update(REEL_ID_RE.findall(url or ""))
-    requested.update(re.findall(r"/posts/([^/?#]+)", url or ""))
-    return bool(requested and tokens and requested & tokens)
+    objects = _story_objects(node)
+    requested = extract_identity('facebook', url)
+    tokens = objects.get('video', set()) if requested.kind == 'video' else objects.get('post', set()) | objects.get('pfbid', set())
+    return bool(requested.tokens & tokens)
 
 
 def parse_facebook(page: str, url: str) -> ParsedPost:
@@ -185,7 +208,7 @@ def parse_facebook(page: str, url: str) -> ParsedPost:
         if _story_matches_url(node, url):
             chosen_text, chosen_feedback, chosen_node = text, feedback_id, node
             break
-    url_has_identity = bool(PFBID_RE.search(url or "") or REEL_ID_RE.search(url or "") or re.search(r"/posts/([^/?#]+)", url or ""))
+    url_has_identity = extract_identity('facebook', url).known()
     if chosen_text is None and not url_has_identity:
         normalized_title = _normalize_text(title)
         for node, text, feedback_id in stories:
@@ -195,6 +218,8 @@ def parse_facebook(page: str, url: str) -> ParsedPost:
                 break
     if chosen_text is None and stories and not url_has_identity:
         chosen_text, chosen_feedback, chosen_node = stories[0][1], stories[0][2], stories[0][0]
+    if chosen_text is None and stories and url_has_identity:
+        result.identity_mismatch = True
 
     if chosen_text is not None:
         result.content = chosen_text
@@ -206,6 +231,8 @@ def parse_facebook(page: str, url: str) -> ParsedPost:
             elif tokens:
                 result.post_id = sorted(tokens)[0]
             result.identity_tokens.update(tokens)
+            result.object_ids = _story_objects(chosen_node)
+            result.post_id_kind = 'post' if chosen_node.get('post_id') is not None else 'video' if chosen_node.get('video_id') or chosen_node.get('videoId') else next((kind for kind, ids in result.object_ids.items() if result.post_id in ids), None)
             result.matched = _story_matches_url(chosen_node, url)
             result.published_at = to_utc_iso(chosen_node.get("creation_time") or chosen_node.get("publish_time"))
             actors = chosen_node.get("actors")
@@ -224,12 +251,10 @@ def parse_facebook(page: str, url: str) -> ParsedPost:
             result.reactions = merged.reactions
             result.comments = merged.comments
             result.shares = merged.shares
-        elif loose_best.reactions is not None or loose_best.comments is not None or loose_best.shares is not None:
-            # Keep story text, but only borrow loose metrics when they came with that same text.
-            if loose_best.content == chosen_text:
-                result.reactions = loose_best.reactions
-                result.comments = loose_best.comments
-                result.shares = loose_best.shares
+        else:
+            # Equal captions are not identity evidence. Only this exact story
+            # can supply counts when no keyed feedback fragments are available.
+            result.reactions, result.comments, result.shares = _feedback_metrics(chosen_node)
         if result.has_data():
             return result
 

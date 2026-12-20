@@ -330,15 +330,23 @@ submit = requests.post(
     timeout=30,
 ).json()
 
-while True:
+if not submit.get('ok') or not submit.get('job_id'):
+    raise RuntimeError(submit.get('error', {}).get('code', 'SUBMIT_FAILED'))
+
+deadline = time.monotonic() + 600
+while time.monotonic() < deadline:
     job = requests.get(
         f"https://socialapi.go.altare.global/v1/jobs/{submit['job_id']}",
         headers=headers,
         timeout=30,
     ).json()
-    if job["status"] in {"succeeded", "failed"}:
+    if job.get('error') and not job.get('status'):
+        raise RuntimeError(job['error']['code'])
+    if job.get("status") in {"succeeded", "failed"}:
         break
     time.sleep(2)
+else:
+    raise TimeoutError('Client stopped polling; the server job may still exist')
 ```
 
 Client Vercel:
@@ -347,3 +355,36 @@ Client Vercel:
 2. Kết thúc invocation, không chờ job xong.
 3. Invocation sau: `GET /v1/jobs/{job_id}` đến khi `succeeded` hoặc `failed`.
 4. Nếu gặp `JOB_NOT_FOUND` sau redeploy mất volume, submit lại với cùng `Idempotency-Key` chỉ khi chắc payload không đổi và job cũ đã hết hạn.
+
+## Reliability follow-up contract
+
+- Production fetch and parse run in a spawned child process. The parent enforces the remaining monotonic deadline, terminates an overdue/cancelled child, and reaps it. Cleanup may add up to two seconds after the processing deadline. Child processes never open the application database.
+- Injected custom `fetch_page` callbacks are an in-process extension point and must cooperate with `current_deadline()`; arbitrary callbacks cannot be preempted. The default application fetcher always uses process isolation.
+- Platform admission is nonblocking for async workers. A busy source requeues the job briefly without consuming an execution attempt or starting its processing budget. Sync requests wait using their remaining budget.
+- Each claim has a unique owner token. Heartbeat and completion require an unexpired lease; cache writes for jobs validate that same lease in the cache transaction. Lost owners cannot publish cache results.
+- Scheduled retries bypass negative cache so they perform an actual new attempt. Ordinary incoming requests still use the documented error TTL. Coalesced waiters keep their own generation's outcome.
+- `GET /v1/jobs/{id}` adds `timing`: `queue_wait_ms`, `processing_elapsed_ms` (terminal jobs; includes retry/backoff after the first admission), and `attempts`.
+
+### Identity metadata
+
+`post_id` remains backward compatible. On Facebook it may be a story ID even when the URL names a Reel. Use typed `meta.identity.objects` for comparison:
+
+```json
+{
+  "post_id": "999",
+  "meta": {
+    "identity": {
+      "verified": true,
+      "matched_on": "resolved",
+      "matched_id": "111",
+      "matched_kind": "video",
+      "post_id_kind": "post",
+      "objects": {"post": ["999"], "video": ["111"]}
+    }
+  }
+}
+```
+
+The metadata records evidence used by this parser; it is not independent proof that counts equal the live UI. Matching captions, actor IDs, and route-only pfbid values cannot establish an alias. A wrapper without structured evidence remains `POST_MISMATCH`, including previously readable wrappers whose identity cannot be established.
+
+`meta.metric_sources` is currently populated for structured Instagram counts, e.g. `{"shares":"media.share_count"}`. An explicit source zero remains zero; an absent source remains null. Other parsers may return an empty source map; an empty map does not imply a verified provenance path.

@@ -7,3 +7,6 @@ tests/_batch_results.json
 tests/_batch_sheet.py
 tests/_retry_failed.py
 data/
+artifacts/
+tests/_live*.json
+scripts/run_live_10.py

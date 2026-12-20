@@ -110,7 +110,19 @@ def parse_instagram(page: str, url: str) -> ParsedPost:
             result.reactions = reactions
             result.comments = comments
             result.shares = shares
-            result.views = parse_count(node.get("play_count") or node.get("view_count") or node.get("video_view_count"))
+            for metric, keys in {
+                'reactions': ('like_count', 'likeCount', 'edge_liked_by', 'edge_media_preview_like'),
+                'comments': ('comment_count', 'commentCount', 'edge_media_to_comment', 'edge_media_to_parent_comment'),
+                'shares': ('share_count', 'reshare_count', 'media_share_count'),
+                'views': ('play_count', 'view_count', 'video_view_count'),
+            }.items():
+                for key in keys:
+                    value = nested_count(node.get(key))
+                    if value is not None:
+                        if metric == 'views':
+                            result.views = value
+                        result.metric_sources[metric] = 'media.' + key
+                        break
             _fill_instagram_metadata(result, node)
             return result
 

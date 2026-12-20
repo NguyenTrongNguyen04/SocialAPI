@@ -209,3 +209,47 @@ def test_readiness_returns_503_when_database_fails(tmp_path, monkeypatch):
         response = client.get('/health/ready')
     assert response.status_code == 503
     assert response.json()['database'] is False
+
+
+def test_job_retry_reaches_upstream_instead_of_replaying_negative_cache(tmp_path, monkeypatch):
+    store = Store(tmp_path / 'retry.db')
+    calls = []
+    clock = [1000]
+    monkeypatch.setattr('app.store.time.time', lambda: clock[0])
+    html = Path('tests/fixtures/tiktok_video.html').read_text(encoding='utf-8')
+    def fetch(p, u):
+        calls.append(u)
+        if len(calls) == 1:
+            raise ApiError('UPSTREAM_ERROR', 'temporary')
+        return html, u
+    worker = JobWorker(store, fetch)
+    job = submit_job(store, 'key', {'url': 'https://www.tiktok.com/@u/video/123'}, None)
+    worker._run(store.claim_job(worker.owner, 30))
+    clock[0] += 10  # next_attempt_at passed, negative cache is still valid
+    worker._run(store.claim_job(worker.owner, 30))
+    assert store.get_job(job['job_id'])['status'] == 'succeeded'
+    assert len(calls) == 2
+
+
+def test_worker_shutdown_cancels_active_processing(tmp_path):
+    entered, cancelled = threading.Event(), threading.Event()
+    html = Path('tests/fixtures/tiktok_video.html').read_text(encoding='utf-8')
+    def fetch(p, u):
+        from app.deadline import current_deadline
+        deadline = current_deadline()
+        entered.set()
+        if deadline.cancelled.wait(3):
+            cancelled.set()
+        deadline.check()
+        return html, u
+    store = Store(tmp_path / 'shutdown.db')
+    worker = JobWorker(store, fetch)
+    submit_job(store, 'key', {'url': 'https://www.tiktok.com/@u/video/123'}, None)
+    worker.start()
+    try:
+        assert entered.wait(2)
+        worker.stop()
+        assert cancelled.is_set()
+        assert all(not thread.is_alive() for thread in worker._threads)
+    finally:
+        worker.stop()

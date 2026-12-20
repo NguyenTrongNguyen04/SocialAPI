@@ -68,6 +68,7 @@ def extract_identity(platform: str, url: str) -> PostIdentity:
         for key in ("story_fbid", "fbid", "v"):
             for value in query.get(key, []):
                 _add(identity, value)
+                identity.kind = identity.kind or ('video' if key == 'v' else 'post')
         return identity
 
     if platform == "linkedin":

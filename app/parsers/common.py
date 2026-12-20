@@ -38,10 +38,14 @@ class ParsedPost:
     author_profile_url: str | None = None
     author_avatar_url: str | None = None
     matched: bool = False
+    identity_mismatch: bool = False
     login_required: bool = False
     not_found: bool = False
     private: bool = False
     identity_tokens: set[str] = field(default_factory=set)
+    object_ids: dict[str, set[str]] = field(default_factory=dict)
+    post_id_kind: str | None = None
+    metric_sources: dict[str, str] = field(default_factory=dict)
 
     def has_data(self) -> bool:
         return self.content is not None or any(
