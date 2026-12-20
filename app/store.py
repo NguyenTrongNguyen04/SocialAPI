@@ -2,6 +2,7 @@ import json
 import sqlite3
 import time
 import uuid
+import hashlib
 from pathlib import Path
 
 SUCCESS_TTL_SECONDS = 24 * 3600
@@ -14,6 +15,10 @@ DEFAULT_MAX_AGE_SECONDS = 3600
 
 
 class IdempotencyConflict(Exception):
+    pass
+
+
+class LeaseLost(Exception):
     pass
 
 
@@ -69,10 +74,6 @@ class Store:
                     created_at REAL NOT NULL,
                     PRIMARY KEY (api_key_hash, idem_key)
                 );
-                CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(status, next_attempt_at, created_at);
-                CREATE INDEX IF NOT EXISTS idx_jobs_lease ON jobs(status, lease_expires_at);
-                CREATE INDEX IF NOT EXISTS idx_cache_expires ON cache(expires_at);
-                CREATE INDEX IF NOT EXISTS idx_jobs_expires ON jobs(expires_at);
                 """
             )
             self._ensure_column(conn, "jobs", "payload_hash", "TEXT")
@@ -82,6 +83,14 @@ class Store:
             self._ensure_column(conn, "jobs", "processing_started_at", "REAL")
             self._ensure_column(conn, "jobs", "queue_wait_ms", "INTEGER")
             self._ensure_column(conn, "idempotency", "payload_hash", "TEXT")
+            # Indexes referencing new columns must follow additive migration.
+            conn.executescript('''
+                CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(status, next_attempt_at, created_at);
+                CREATE INDEX IF NOT EXISTS idx_jobs_lease ON jobs(status, lease_expires_at);
+                CREATE INDEX IF NOT EXISTS idx_cache_expires ON cache(expires_at);
+                CREATE INDEX IF NOT EXISTS idx_jobs_expires ON jobs(expires_at);
+                CREATE INDEX IF NOT EXISTS idx_idempotency_job ON idempotency(job_id);
+            ''')
         finally:
             conn.close()
 
@@ -101,10 +110,16 @@ class Store:
             return None
         return {"kind": row["kind"], "payload": json.loads(row["payload"]), "fetched_at": row["fetched_at"]}
 
-    def set_cache(self, cache_key: str, kind: str, payload: dict, ttl_seconds: int) -> float:
+    def set_cache(self, cache_key: str, kind: str, payload: dict, ttl_seconds: int, lease: tuple[str, str] | None = None) -> float:
         now = time.time()
         conn = self._connect()
         try:
+            conn.execute('BEGIN IMMEDIATE')
+            if lease:
+                active = conn.execute("SELECT 1 FROM jobs WHERE job_id=? AND lease_owner=? AND status='running' AND lease_expires_at>?",
+                                      (*lease, now)).fetchone()
+                if not active:
+                    raise LeaseLost('Job no longer owns an active lease')
             conn.execute(
                 """
                 INSERT INTO cache(cache_key, kind, payload, fetched_at, expires_at)
@@ -117,6 +132,11 @@ class Store:
                 """,
                 (cache_key, kind, json.dumps(payload, ensure_ascii=False), now, now + ttl_seconds),
             )
+            conn.execute('COMMIT')
+        except Exception:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
         finally:
             conn.close()
         return now
@@ -141,7 +161,10 @@ class Store:
                 if row:
                     job = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (row["job_id"],)).fetchone()
                     if job and job["expires_at"] >= now:
-                        if (row["payload_hash"] or job["payload_hash"]) != payload_hash:
+                        stored_hash = row["payload_hash"] or job["payload_hash"]
+                        if not stored_hash:
+                            stored_hash = hashlib.sha256(json.dumps(json.loads(job['request_json']), sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
+                        if stored_hash != payload_hash:
                             conn.execute("ROLLBACK")
                             raise IdempotencyConflict("Idempotency-Key đã dùng cho payload khác")
                         conn.execute("COMMIT")
@@ -235,7 +258,25 @@ class Store:
         finally:
             conn.close()
         claimed = self.get_job(row["job_id"])
+        if claimed:
+            claimed['_first_claim'] = row['processing_started_at'] is None
         return claimed
+
+    def defer_unadmitted(self, job: dict, owner: str) -> bool:
+        """No execution slot was obtained; do not spend an attempt or budget."""
+        now = time.time()
+        conn = self._connect()
+        try:
+            cur = conn.execute('''
+                UPDATE jobs SET status='queued', attempts=MAX(0,attempts-1),
+                    lease_owner=NULL, lease_expires_at=NULL, updated_at=?, next_attempt_at=?,
+                    processing_started_at=CASE WHEN ? THEN NULL ELSE processing_started_at END,
+                    queue_wait_ms=CASE WHEN ? THEN NULL ELSE queue_wait_ms END
+                WHERE job_id=? AND lease_owner=? AND status='running' AND lease_expires_at>?
+            ''', (now, now + .2, job.get('_first_claim', False), job.get('_first_claim', False), job['job_id'], owner, now))
+            return cur.rowcount == 1
+        finally:
+            conn.close()
 
     def heartbeat(self, job_id: str, owner: str, lease_seconds: int) -> bool:
         now = time.time()
@@ -244,9 +285,9 @@ class Store:
             cur = conn.execute(
                 """
                 UPDATE jobs SET lease_expires_at = ?, updated_at = ?
-                WHERE job_id = ? AND lease_owner = ? AND status = 'running'
+                WHERE job_id = ? AND lease_owner = ? AND status = 'running' AND lease_expires_at > ?
                 """,
-                (now + lease_seconds, now, job_id, owner),
+                (now + lease_seconds, now, job_id, owner, now),
             )
             return cur.rowcount == 1
         finally:
@@ -269,7 +310,7 @@ class Store:
                 UPDATE jobs
                 SET status = ?, result_json = ?, error_json = ?, updated_at = ?,
                     next_attempt_at = ?, lease_owner = NULL, lease_expires_at = NULL
-                WHERE job_id = ? AND lease_owner = ? AND status = 'running'
+                WHERE job_id = ? AND lease_owner = ? AND status = 'running' AND lease_expires_at > ?
                 """,
                 (
                     status,
@@ -279,6 +320,7 @@ class Store:
                     next_attempt_at or now,
                     job_id,
                     owner,
+                    now,
                 ),
             )
             return cur.rowcount == 1
@@ -294,7 +336,7 @@ class Store:
                 """
                 UPDATE jobs
                 SET status = 'queued', lease_owner = NULL, lease_expires_at = NULL, updated_at = ?, next_attempt_at = ?
-                WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ? AND attempts < ?
+                WHERE status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at <= ?) AND attempts < ?
                 """,
                 (now, now, now, max_attempts),
             )
@@ -302,7 +344,7 @@ class Store:
                 """
                 UPDATE jobs
                 SET status = 'failed', error_json = ?, updated_at = ?, lease_owner = NULL, lease_expires_at = NULL
-                WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ? AND attempts >= ?
+                WHERE status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at <= ?) AND attempts >= ?
                 """,
                 (
                     json.dumps({"code": "UPSTREAM_ERROR", "message": "Job mất lease và hết số lần thử"}),

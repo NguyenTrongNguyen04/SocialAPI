@@ -16,6 +16,7 @@ from app.deadline import Deadline, reset_deadline, set_deadline
 from app.errors import ApiError
 from app.fetchers import fetch_for_platform
 from app.jobs import JobWorker, read_job, submit_job
+from app.isolation import PlatformFetcher
 from app.runtime_config import load_runtime_config
 from app.schemas import MetricsRequest
 from app.service import resolve_post
@@ -63,10 +64,7 @@ def create_app(
     }
     runtime = load_runtime_config()
 
-    def default_fetch(platform: str, url: str) -> tuple[str, str]:
-        return fetch_for_platform(platform, url, cookies)
-
-    fetcher = fetch_page or default_fetch
+    fetcher = fetch_page or PlatformFetcher(cookies)
     store = Store(Path(data_dir or (settings.data_dir if settings else "data")) / "socialapi.db")
     coordinator = ConcurrencyCoordinator(
         runtime.global_concurrency,
@@ -114,7 +112,12 @@ def create_app(
     @app.get("/health/ready")
     @app.get("/ready")
     def ready():
-        db_ok = store.ping()
+        queue = None
+        try:
+            db_ok = store.ping()
+            queue = store.stats()
+        except Exception:
+            db_ok = False
         worker_ok = worker.alive() if start_worker else True
         ok = db_ok and worker_ok
         return JSONResponse(
@@ -123,7 +126,7 @@ def create_app(
                 "ok": ok,
                 "database": db_ok,
                 "worker": worker_ok,
-                "queue": store.stats(),
+                "queue": queue,
                 "worker_heartbeat_at": worker.last_heartbeat_at,
                 "last_success_at": worker.last_success_at,
             },

@@ -1,5 +1,6 @@
 import contextvars
 import time
+import threading
 
 from app.errors import ApiError
 
@@ -13,6 +14,10 @@ class Deadline:
         self.clock = clock
         self.started = clock()
         self.end = self.started + budget_seconds
+        self.cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancelled.set()
 
     def remaining(self) -> float:
         return self.end - self.clock()
@@ -21,12 +26,15 @@ class Deadline:
         return self.remaining() <= 0
 
     def check(self) -> None:
-        if self.expired():
+        if self.cancelled.is_set() or self.expired():
             raise ApiError("UPSTREAM_ERROR", "Hết ngân sách thời gian xử lý")
 
     def request_timeout(self, default_timeout: float) -> float:
         self.check()
-        return max(0.1, min(default_timeout, self.remaining()))
+        remaining = self.remaining()
+        if remaining <= 0:
+            self.check()
+        return min(default_timeout, remaining)
 
 
 def set_deadline(deadline: Deadline | None):

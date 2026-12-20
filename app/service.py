@@ -100,7 +100,12 @@ def _verify_match(platform: str, request_url: str, canonical_url: str, parsed: P
 
 def fetch_and_parse(url: str, fetch_page: FetchPage) -> dict:
     detected = detect_platform(url)
+    deadline = current_deadline()
+    if deadline:
+        deadline.check()
     html, canonical_url = fetch_page(detected.platform, detected.url)
+    if deadline:
+        deadline.check()
     parsed = PARSERS[detected.platform](html, canonical_url or detected.url)
     if not parsed.has_data() and canonical_url != detected.url:
         parsed = PARSERS[detected.platform](html, detected.url)
@@ -115,6 +120,8 @@ def fetch_and_parse(url: str, fetch_page: FetchPage) -> dict:
         raise ApiError("PARSE_FAILED", "Không đọc được nội dung hoặc số liệu bài viết")
 
     _verify_match(detected.platform, detected.url, canonical_url, parsed)
+    if deadline:
+        deadline.check()
     if not canonical_url:
         raise ApiError("PARSE_FAILED", "Chưa xác định được canonical URL")
 
@@ -142,6 +149,7 @@ def resolve_post(
     refresh: bool = False,
     coordinator=None,
     coalescer: Coalescer | None = None,
+    lease: tuple[str, str] | None = None,
 ) -> dict:
     detected = detect_platform(url)
     max_age = DEFAULT_MAX_AGE_SECONDS if max_age_seconds is None else max(0, max_age_seconds)
@@ -177,8 +185,10 @@ def resolve_post(
     deadline = current_deadline()
     wait_timeout = deadline.remaining() if deadline else 180
     if not owner:
-        event.wait(timeout=max(0.1, wait_timeout))
-        shared = coalescer.result(key)
+        event.wait(timeout=max(0, wait_timeout))
+        if deadline:
+            deadline.check()
+        shared = coalescer.result(key, event)
         if shared:
             kind, value = shared
             if kind == "error":
@@ -215,19 +225,24 @@ def resolve_post(
             if not coordinator.acquire(detected.platform, timeout=timeout):
                 raise ApiError("UPSTREAM_ERROR", "Hết ngân sách thời gian khi chờ slot xử lý")
             acquired = True
+        if deadline:
+            deadline.check()
         try:
-            payload = fetch_and_parse(url, fetch_page)
+            inspector = getattr(fetch_page, 'inspect', None)
+            payload = inspector(url) if inspector is not None else fetch_and_parse(url, fetch_page)
         except ApiError as exc:
             if store:
                 existing = store.get_cache(key)
                 if not existing or existing["kind"] != "success":
                     ttl = TRANSIENT_TTL_SECONDS if exc.code in {"UPSTREAM_ERROR", "PARSE_FAILED"} else INACCESSIBLE_TTL_SECONDS
-                    store.set_cache(key, "error", {"code": exc.code, "message": exc.message}, ttl)
+                    store.set_cache(key, "error", {"code": exc.code, "message": exc.message}, ttl, lease=lease)
             coalescer.finish(key, "error", exc)
             finished = True
             raise
+        if deadline:
+            deadline.check()
         if store:
-            fetched_at = store.set_cache(key, "success", payload, SUCCESS_TTL_SECONDS)
+            fetched_at = store.set_cache(key, "success", payload, SUCCESS_TTL_SECONDS, lease=lease)
             payload["meta"]["fetched_at"] = _iso_from_epoch(fetched_at)
             payload["meta"]["served_at"] = payload["meta"]["fetched_at"]
         coalescer.finish(key, "success", payload)

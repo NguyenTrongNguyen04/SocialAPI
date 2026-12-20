@@ -12,7 +12,7 @@ from app.detector import detect_platform
 from app.errors import ApiError
 from app.runtime_config import RuntimeConfig, load_runtime_config
 from app.service import FetchPage, resolve_post
-from app.store import Store
+from app.store import Store, LeaseLost
 
 logger = logging.getLogger("socialapi.jobs")
 RETRYABLE = {"UPSTREAM_ERROR", "PARSE_FAILED"}
@@ -63,7 +63,7 @@ class JobWorker:
             thread.join(timeout=2)
 
     def alive(self) -> bool:
-        return any(thread.is_alive() for thread in self._threads) and not self._stop.is_set()
+        return bool(self._threads) and all(thread.is_alive() for thread in self._threads) and not self._stop.is_set()
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -71,24 +71,27 @@ class JobWorker:
                 break
             try:
                 self.store.recover_expired_leases(self.config.job_max_attempts)
-                job = self.store.claim_job(self.owner, self.config.job_lease_seconds)
+                job = self.store.claim_job(f'{self.owner}:{uuid.uuid4().hex}', self.config.job_lease_seconds)
                 self.last_heartbeat_at = time.time()
                 self._claim_errors = 0
+                if not job:
+                    self.store.cleanup_expired(self.config.cleanup_batch_size)
+                else:
+                    self._run(job)
             except Exception:
                 self._claim_errors += 1
                 logger.exception("job claim failed")
                 if self._claim_errors >= 5:
-                    time.sleep(2)
+                    self._stop.set()
                 else:
-                    time.sleep(0.5)
+                    self._stop.wait(0.5)
                 continue
             if not job:
-                self.store.cleanup_expired(self.config.cleanup_batch_size)
-                time.sleep(0.2)
+                self._stop.wait(0.2)
                 continue
-            self._run(job)
 
     def _run(self, job: dict) -> None:
+        owner = job.get('lease_owner') or self.owner
         request_data = json.loads(job["request_json"])
         platform = "unknown"
         try:
@@ -98,15 +101,9 @@ class JobWorker:
 
         acquired = True
         if self.coordinator is not None:
-            acquired = self.coordinator.acquire(platform, timeout=self.config.job_budget_seconds)
+            acquired = self.coordinator.acquire(platform, timeout=0)
         if not acquired:
-            self.store.finish_job(
-                job["job_id"],
-                self.owner,
-                "queued",
-                error={"code": "UPSTREAM_ERROR", "message": "Chưa lấy được slot xử lý"},
-                next_attempt_at=time.time() + 1,
-            )
+            self.store.defer_unadmitted(job, owner)
             return
 
         started_at = job.get("processing_started_at") or time.time()
@@ -114,7 +111,7 @@ class JobWorker:
         if remaining <= 0:
             self.store.finish_job(
                 job["job_id"],
-                self.owner,
+                owner,
                 "failed",
                 error={"code": "UPSTREAM_ERROR", "message": "Hết ngân sách thời gian xử lý"},
             )
@@ -130,7 +127,12 @@ class JobWorker:
 
         def _heartbeat():
             while not heartbeat_stop.wait(self.config.job_lease_seconds / 3):
-                if not self.store.heartbeat(job["job_id"], self.owner, self.config.job_lease_seconds):
+                try:
+                    active = self.store.heartbeat(job["job_id"], owner, self.config.job_lease_seconds)
+                except Exception:
+                    active = False
+                if not active:
+                    deadline.cancel()
                     break
 
         beat = threading.Thread(target=_heartbeat, daemon=True)
@@ -144,9 +146,10 @@ class JobWorker:
                 refresh=bool(request_data.get("refresh")),
                 coordinator=None,
                 coalescer=self.coalescer,
+                lease=(job['job_id'], owner),
             )
             deadline.check()
-            saved = self.store.finish_job(job["job_id"], self.owner, "succeeded", result=result)
+            saved = self.store.finish_job(job["job_id"], owner, "succeeded", result=result)
             if saved:
                 self.last_success_at = time.time()
             logger.info(
@@ -158,6 +161,8 @@ class JobWorker:
                 int((time.monotonic() - started) * 1000),
                 result.get("meta", {}).get("cached"),
             )
+        except LeaseLost:
+            logger.warning('job_lease_lost job_id=%s', job['job_id'])
         except ApiError as exc:
             self._fail_or_retry(job, exc.code, exc.message, platform)
         except Exception:
@@ -165,6 +170,7 @@ class JobWorker:
             self._fail_or_retry(job, "UPSTREAM_ERROR", "Job thất bại", platform)
         finally:
             heartbeat_stop.set()
+            beat.join(timeout=1)
             reset_job_attempt(job_attempt_token)
             reset_attempt_budget(attempt_token)
             reset_deadline(token)
@@ -172,20 +178,21 @@ class JobWorker:
                 self.coordinator.release(platform)
 
     def _fail_or_retry(self, job: dict, code: str, message: str, platform: str) -> None:
+        owner = job.get('lease_owner') or self.owner
         started_at = job.get("processing_started_at") or time.time()
         remaining = self.config.job_budget_seconds - max(0.0, time.time() - started_at)
         delay = min(8, 2 ** (job["attempts"] - 1)) + random.random()
         if code in RETRYABLE and job["attempts"] < self.config.job_max_attempts and remaining > delay:
             self.store.finish_job(
                 job["job_id"],
-                self.owner,
+                owner,
                 "queued",
                 error={"code": code, "message": message},
                 next_attempt_at=time.time() + delay,
             )
             logger.info("job_retry job_id=%s platform=%s attempt=%s error_code=%s", job["job_id"], platform, job["attempts"], code)
             return
-        self.store.finish_job(job["job_id"], self.owner, "failed", error={"code": code, "message": message})
+        self.store.finish_job(job["job_id"], owner, "failed", error={"code": code, "message": message})
         logger.info("job_failed job_id=%s platform=%s attempt=%s error_code=%s", job["job_id"], platform, job["attempts"], code)
 
 
