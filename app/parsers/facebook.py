@@ -169,7 +169,44 @@ def _story_matches_url(node: dict, url: str) -> bool:
     return bool(requested.tokens & tokens)
 
 
-def parse_facebook(page: str, url: str) -> ParsedPost:
+def _primary_share_candidate(blobs: list, title: str):
+    """Infer only from the primary permalink payload, never news-feed items.
+
+    Facebook can render a wrapper pfbid route whose main node_v2 holds a
+    different story pfbid. This is page evidence, not an ID alias mapping.
+    """
+    normalized_title = _normalize_text(title)
+    candidates = {}
+    for blob in blobs:
+        for node in walk(blob):
+            if not isinstance(node, dict):
+                continue
+            bbox = node.get('__bbox')
+            if not isinstance(bbox, dict):
+                continue
+            data = bbox.get('result', {})
+            data = data.get('data', {}) if isinstance(data, dict) else {}
+            primary = data.get('node_v2') if isinstance(data, dict) else None
+            if not isinstance(primary, dict):
+                continue
+            sections = primary.get('comet_sections')
+            content = sections.get('content') if isinstance(sections, dict) else None
+            story = content.get('story') if isinstance(content, dict) else None
+            if not isinstance(story, dict):
+                continue
+            text = _story_message(story)
+            normalized = _normalize_text(text or '')
+            post_id = str(story.get('post_id') or '')
+            feedback_id = _feedback_id(story)
+            if not post_id.isdigit() or not feedback_id or len(normalized) < 40:
+                continue
+            if normalized[:40] not in normalized_title:
+                continue
+            candidates[(post_id, feedback_id, normalized)] = (story, text, feedback_id)
+    return next(iter(candidates.values())) if len(candidates) == 1 else None
+
+
+def parse_facebook(page: str, url: str, *, allow_share_page: bool = False) -> ParsedPost:
     result = ParsedPost()
     title = _page_title(page)
     blobs = extract_json_blobs(page)
@@ -208,6 +245,11 @@ def parse_facebook(page: str, url: str) -> ParsedPost:
         if _story_matches_url(node, url):
             chosen_text, chosen_feedback, chosen_node = text, feedback_id, node
             break
+    if chosen_text is None and allow_share_page:
+        candidate = _primary_share_candidate(blobs, title)
+        if candidate:
+            chosen_node, chosen_text, chosen_feedback = candidate
+            result.share_page_evidence = ['primary_node_v2_story', 'page_title_prefix', 'keyed_feedback']
     url_has_identity = extract_identity('facebook', url).known()
     if chosen_text is None and not url_has_identity:
         normalized_title = _normalize_text(title)

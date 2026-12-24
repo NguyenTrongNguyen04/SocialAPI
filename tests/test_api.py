@@ -21,7 +21,7 @@ def test_health_does_not_require_api_key():
     client = make_client()
     response = client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"ok": True}
+    assert response.json() == {"ok": True, "release": "2026.12.24.1"}
 
 
 def test_json_response_declares_utf8_charset():

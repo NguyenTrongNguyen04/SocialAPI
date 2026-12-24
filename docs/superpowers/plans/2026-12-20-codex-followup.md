@@ -29,3 +29,5 @@ Baseline: GitHub 41b7003 plus the uncommitted source snapshot from the user's lo
 
 - User approved improving the repository, excluding visibility changes and rate limits. Work is isolated in a clone on codex/socialapi-reliability; the original Cursor checkout is untouched.
 - No live success or Monid replacement claim will be made from fixture tests. Shared production remains unchanged.
+- Follow-up review: reproduced and fixed stale SQLite lease timestamps after lock waits, coalesced-waiter shutdown cancellation, and conflicting Facebook path/query ID sources. Full suite reached119passing tests.
+- User then requested broader Facebook share/p recognition. The source HTML showed a primary node_v2 story with a different pfbid but a matching page-title caption. Added an explicitly inferred, share/p-only fallback; exact direct-post/Reel matching remains unchanged. New synthetic tests cover success, duplicate fragments, ambiguity, suggested stories and scope exclusions. No visibility-policy or rate-limit changes.

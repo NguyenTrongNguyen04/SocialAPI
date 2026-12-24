@@ -58,17 +58,26 @@ def extract_identity(platform: str, url: str) -> PostIdentity:
         if reel:
             _add(identity, reel.group(1))
             identity.kind = "video"
+            return identity
         post = FACEBOOK_POST_RE.search(path)
         if post:
             _add(identity, post.group(1))
             identity.kind = identity.kind or "post"
-        for pfbid in PFBID_RE.findall(url or ""):
+            return identity
+        for pfbid in PFBID_RE.findall(path):
             _add(identity, pfbid)
             identity.kind = identity.kind or "post"
+        if identity.known():
+            return identity
         for key in ("story_fbid", "fbid", "v"):
             for value in query.get(key, []):
-                _add(identity, value)
-                identity.kind = identity.kind or ('video' if key == 'v' else 'post')
+                if value.isdigit() or PFBID_RE.fullmatch(value):
+                    _add(identity, value)
+                    identity.kind = 'video' if key == 'v' else 'post'
+            if identity.known():
+                # One identity source at a time; never combine story IDs and
+                # video IDs merely because both occur in a query string.
+                return identity
         return identity
 
     if platform == "linkedin":

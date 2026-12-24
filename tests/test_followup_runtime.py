@@ -253,3 +253,106 @@ def test_worker_shutdown_cancels_active_processing(tmp_path):
         assert all(not thread.is_alive() for thread in worker._threads)
     finally:
         worker.stop()
+
+
+@pytest.mark.parametrize('operation', ['cache', 'heartbeat', 'finish'])
+def test_waiting_for_sqlite_lock_does_not_preserve_expired_lease(tmp_path, monkeypatch, operation):
+    from app.store import LeaseLost
+    clock = [1000]
+    monkeypatch.setattr('app.store.time.time', lambda: clock[0])
+    store = Store(tmp_path / 'locked.db')
+    job = submit_job(store, 'key', {'url': 'https://www.tiktok.com/@u/video/123'}, None)
+    store.claim_job('old', 10)
+    original = store._connect
+    blocker = original()
+    blocker.execute('BEGIN IMMEDIATE')
+    connected = threading.Event()
+    result = []
+    def connect():
+        connection = original()
+        connected.set()
+        return connection
+    store._connect = connect
+    def write():
+        try:
+            if operation == 'cache':
+                store.set_cache('post', 'success', {'ok': True}, 3600, lease=(job['job_id'], 'old'))
+                result.append(True)
+            elif operation == 'heartbeat':
+                result.append(store.heartbeat(job['job_id'], 'old', 30))
+            else:
+                result.append(store.finish_job(job['job_id'], 'old', 'succeeded', result={'ok': True}))
+        except LeaseLost:
+            result.append(False)
+    thread = threading.Thread(target=write)
+    thread.start()
+    try:
+        assert connected.wait(2)
+        clock[0] = 1011
+    finally:
+        blocker.execute('COMMIT')
+        blocker.close()
+        thread.join(3)
+    assert result == [False]
+
+
+def test_shutdown_interrupts_waiter_owned_by_an_unrelated_request(tmp_path):
+    from app.coordinator import Coalescer
+    store = Store(tmp_path / 'waiter.db')
+    coalescer = Coalescer()
+    url = 'https://www.tiktok.com/@u/video/123'
+    key = 'tiktok:' + url
+    _, flight = coalescer.begin(key)  # a sync request owns this flight
+    entered = threading.Event()
+    original_wait = flight.wait
+    def wait(timeout=None):
+        entered.set()
+        return original_wait(timeout)
+    flight.wait = wait
+    worker = JobWorker(store, lambda p, u: ('', u), coalescer=coalescer)
+    submit_job(store, 'key', {'url': url}, None)
+    worker.start()
+    try:
+        assert entered.wait(2)
+        worker.stop()
+        assert all(not thread.is_alive() for thread in worker._threads)
+        assert not worker._deadlines
+    finally:
+        coalescer.finish(key, 'error', ApiError('UPSTREAM_ERROR', 'cancel fixture'))
+        worker.stop()
+
+
+def test_cache_deadline_is_checked_after_waiting_for_database_lock(tmp_path):
+    store = Store(tmp_path / 'deadline-lock.db')
+    clock = [0]
+    deadline = Deadline(1, clock=lambda: clock[0])
+    original = store._connect
+    blocker = original()
+    blocker.execute('BEGIN IMMEDIATE')
+    connected = threading.Event()
+    outcome = []
+    def connect():
+        conn = original()
+        connected.set()
+        return conn
+    store._connect = connect
+    def write():
+        token = set_deadline(deadline)
+        try:
+            store.set_cache('post', 'success', {'ok': True}, 3600)
+            outcome.append('published')
+        except ApiError:
+            outcome.append('expired')
+        finally:
+            reset_deadline(token)
+    thread = threading.Thread(target=write)
+    thread.start()
+    try:
+        assert connected.wait(2)
+        clock[0] = 2
+    finally:
+        blocker.execute('COMMIT')
+        blocker.close()
+        thread.join(3)
+    assert outcome == ['expired']
+    assert store.get_cache('post') is None

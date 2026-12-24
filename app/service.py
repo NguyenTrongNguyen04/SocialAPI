@@ -1,5 +1,7 @@
 import time
 import uuid
+import re
+from urllib.parse import urlsplit
 from collections.abc import Callable
 from datetime import datetime, timezone
 
@@ -88,6 +90,17 @@ def _verify_match(platform: str, request_url: str, canonical_url: str, parsed: P
         tokens = parsed.object_ids.get('video', set()) if target.kind == 'video' else parsed.object_ids.get('post', set()) | parsed.object_ids.get('pfbid', set())
     overlap = target.tokens & tokens
     if not overlap:
+        if platform == 'facebook' and parsed.share_page_evidence:
+            return {
+                'verified': False,
+                'confidence': 'inferred',
+                'matched_on': 'share_page_content',
+                'matched_id': parsed.post_id,
+                'matched_kind': 'post',
+                'post_id_kind': parsed.post_id_kind,
+                'objects': {key: sorted(values) for key, values in parsed.object_ids.items()},
+                'evidence': parsed.share_page_evidence,
+            }
         raise ApiError("POST_MISMATCH", "Không đủ bằng chứng khớp đúng bài viết được yêu cầu")
     return {
         'verified': True,
@@ -108,6 +121,15 @@ def fetch_and_parse(url: str, fetch_page: FetchPage) -> dict:
     if deadline:
         deadline.check()
     parsed = PARSERS[detected.platform](html, canonical_url or detected.url)
+    # Broader page-based inference is explicitly limited to share/p → pfbid
+    # wrappers. Direct post URLs, numeric redirects and Reels remain ID-based.
+    if detected.platform == 'facebook' and not parsed.matched and re.fullmatch(r'/share/p/[^/]+/?', urlsplit(detected.url).path):
+        canonical = detect_platform(canonical_url) if canonical_url else None
+        target = extract_identity('facebook', canonical_url or '')
+        if canonical and canonical.platform == 'facebook' and target.kind == 'post' and target.tokens and all(value.startswith('pfbid') for value in target.tokens):
+            inferred = parse_facebook(html, canonical_url, allow_share_page=True)
+            if inferred.share_page_evidence:
+                parsed = inferred
     if not parsed.has_data() and canonical_url != detected.url:
         parsed = PARSERS[detected.platform](html, detected.url)
 
@@ -191,7 +213,11 @@ def resolve_post(
     deadline = current_deadline()
     wait_timeout = deadline.remaining() if deadline else 180
     if not owner:
-        event.wait(timeout=max(0, wait_timeout))
+        wait_end = time.monotonic() + max(0, wait_timeout)
+        while not event.is_set() and time.monotonic() < wait_end:
+            if deadline:
+                deadline.check()
+            event.wait(timeout=min(.05, max(0, wait_end - time.monotonic())))
         if deadline:
             deadline.check()
         shared = coalescer.result(key, event)
@@ -251,6 +277,8 @@ def resolve_post(
             fetched_at = store.set_cache(key, "success", payload, SUCCESS_TTL_SECONDS, lease=lease)
             payload["meta"]["fetched_at"] = _iso_from_epoch(fetched_at)
             payload["meta"]["served_at"] = payload["meta"]["fetched_at"]
+        if deadline:
+            deadline.check()
         coalescer.finish(key, "success", payload)
         finished = True
         return payload

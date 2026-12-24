@@ -46,6 +46,7 @@ class ParsedPost:
     object_ids: dict[str, set[str]] = field(default_factory=dict)
     post_id_kind: str | None = None
     metric_sources: dict[str, str] = field(default_factory=dict)
+    share_page_evidence: list[str] = field(default_factory=list)
 
     def has_data(self) -> bool:
         return self.content is not None or any(

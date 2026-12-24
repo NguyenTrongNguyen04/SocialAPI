@@ -4,6 +4,7 @@ import time
 import uuid
 import hashlib
 from pathlib import Path
+from app.deadline import current_deadline
 
 SUCCESS_TTL_SECONDS = 24 * 3600
 TRANSIENT_TTL_SECONDS = 60
@@ -111,10 +112,14 @@ class Store:
         return {"kind": row["kind"], "payload": json.loads(row["payload"]), "fetched_at": row["fetched_at"]}
 
     def set_cache(self, cache_key: str, kind: str, payload: dict, ttl_seconds: int, lease: tuple[str, str] | None = None) -> float:
-        now = time.time()
+        encoded = json.dumps(payload, ensure_ascii=False)
         conn = self._connect()
         try:
             conn.execute('BEGIN IMMEDIATE')
+            now = time.time()
+            deadline = current_deadline()
+            if deadline:
+                deadline.check()
             if lease:
                 active = conn.execute("SELECT 1 FROM jobs WHERE job_id=? AND lease_owner=? AND status='running' AND lease_expires_at>?",
                                       (*lease, now)).fetchone()
@@ -130,7 +135,7 @@ class Store:
                     fetched_at = excluded.fetched_at,
                     expires_at = excluded.expires_at
                 """,
-                (cache_key, kind, json.dumps(payload, ensure_ascii=False), now, now + ttl_seconds),
+                (cache_key, kind, encoded, now, now + ttl_seconds),
             )
             conn.execute('COMMIT')
         except Exception:
@@ -153,6 +158,7 @@ class Store:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
             if idem_key:
                 row = conn.execute(
                     "SELECT job_id, payload_hash FROM idempotency WHERE api_key_hash = ? AND idem_key = ?",
@@ -218,6 +224,7 @@ class Store:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
             row = conn.execute(
                 """
                 SELECT * FROM jobs
@@ -267,6 +274,8 @@ class Store:
         now = time.time()
         conn = self._connect()
         try:
+            conn.execute('BEGIN IMMEDIATE')
+            now = time.time()
             cur = conn.execute('''
                 UPDATE jobs SET status='queued', attempts=MAX(0,attempts-1),
                     lease_owner=NULL, lease_expires_at=NULL, updated_at=?, next_attempt_at=?,
@@ -274,6 +283,7 @@ class Store:
                     queue_wait_ms=CASE WHEN ? THEN NULL ELSE queue_wait_ms END
                 WHERE job_id=? AND lease_owner=? AND status='running' AND lease_expires_at>?
             ''', (now, now + .2, job.get('_first_claim', False), job.get('_first_claim', False), job['job_id'], owner, now))
+            conn.execute('COMMIT')
             return cur.rowcount == 1
         finally:
             conn.close()
@@ -282,6 +292,8 @@ class Store:
         now = time.time()
         conn = self._connect()
         try:
+            conn.execute('BEGIN IMMEDIATE')
+            now = time.time()
             cur = conn.execute(
                 """
                 UPDATE jobs SET lease_expires_at = ?, updated_at = ?
@@ -289,6 +301,7 @@ class Store:
                 """,
                 (now + lease_seconds, now, job_id, owner, now),
             )
+            conn.execute('COMMIT')
             return cur.rowcount == 1
         finally:
             conn.close()
@@ -302,9 +315,12 @@ class Store:
         error: dict | None = None,
         next_attempt_at: float | None = None,
     ) -> bool:
-        now = time.time()
+        result_json = json.dumps(result, ensure_ascii=False) if result is not None else None
+        error_json = json.dumps(error, ensure_ascii=False) if error is not None else None
         conn = self._connect()
         try:
+            conn.execute('BEGIN IMMEDIATE')
+            now = time.time()
             cur = conn.execute(
                 """
                 UPDATE jobs
@@ -314,8 +330,8 @@ class Store:
                 """,
                 (
                     status,
-                    json.dumps(result, ensure_ascii=False) if result is not None else None,
-                    json.dumps(error, ensure_ascii=False) if error is not None else None,
+                    result_json,
+                    error_json,
                     now,
                     next_attempt_at or now,
                     job_id,
@@ -323,6 +339,7 @@ class Store:
                     now,
                 ),
             )
+            conn.execute('COMMIT')
             return cur.rowcount == 1
         finally:
             conn.close()
@@ -332,6 +349,7 @@ class Store:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
             conn.execute(
                 """
                 UPDATE jobs
@@ -365,6 +383,7 @@ class Store:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
             conn.execute(
                 "DELETE FROM cache WHERE cache_key IN (SELECT cache_key FROM cache WHERE expires_at < ? LIMIT ?)",
                 (now, batch_size),

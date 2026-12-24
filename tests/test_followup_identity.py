@@ -79,3 +79,11 @@ def test_instagram_explicit_zero_is_distinct_from_missing_and_has_source():
     missing = inspect({})
     assert missing['metrics']['shares'] is None
     assert 'shares' not in missing['meta']['metric_sources']
+
+
+@pytest.mark.parametrize('query', ['story_fbid=222', 'v=222', 'fbid=222', 'tracking=pfbidOTHER'])
+def test_reel_path_identity_is_not_overridden_by_query_ids(query):
+    html = page(story('999', video_id='222', feedback={'reaction_count': 500}))
+    with pytest.raises(ApiError) as error:
+        fetch_and_parse('https://www.facebook.com/reel/111?' + query, lambda p, u: (html, u))
+    assert error.value.code == 'POST_MISMATCH'

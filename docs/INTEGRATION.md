@@ -15,6 +15,12 @@ GET /health/ready
 
 `/health` là liveness. `/health/ready` là readiness: database mở được và worker job đang chạy. Nếu worker chết, readiness trả HTTP 503.
 
+Release 2026.12.24.1 returns `{"ok":true,"release":"2026.12.24.1"}` from /health.
+Use this marker to verify the running deployment after an update.
+LinkedIn reads counters from the matching SocialMediaPosting JSON-LD object.
+An ugcPost route may reference an activity only when its canonical link,
+og:url and that JSON-LD object's @id agree. Comment and author counters are excluded.
+
 ## Xác thực
 
 ```text
@@ -385,6 +391,12 @@ Client Vercel:
 }
 ```
 
-The metadata records evidence used by this parser; it is not independent proof that counts equal the live UI. Matching captions, actor IDs, and route-only pfbid values cannot establish an alias. A wrapper without structured evidence remains `POST_MISMATCH`, including previously readable wrappers whose identity cannot be established.
+The metadata records evidence used by this parser; it is not independent proof that counts equal the live UI. Actor IDs and route-only pfbid values cannot establish an ID alias. Exact matches retain `verified:true`. The share/p page-evidence fallback below does not establish an ID alias and returns `verified:false`.
 
 `meta.metric_sources` is currently populated for structured Instagram counts, e.g. `{"shares":"media.share_count"}`. An explicit source zero remains zero; an absent source remains null. Other parsers may return an empty source map; an empty map does not imply a verified provenance path.
+
+### Broader Facebook share/p recognition
+
+For an input `/share/p/<token>/` that resolves to a post pfbid wrapper, the parser can use page evidence when direct ID matching fails. It requires a unique primary `__bbox.result.data.node_v2.comet_sections.content.story`, a numeric story ID, keyed feedback, and at least40 normalized caption characters matching the page title. Counts remain attached to that story's feedback; suggested feed items and matching captions alone are insufficient.
+
+The success response explicitly returns `meta.identity.verified:false`, `confidence:"inferred"`, `matched_on:"share_page_content"`, and the evidence list. `post_id` names the selected story; `canonical_url` retains the actual redirect URL. The wrapper pfbid is not added to the story's aliases. This inference is more permissive than exact ID matching and may be reviewed separately by clients. Direct post URLs, numeric post redirects, and share/r/Reel links retain strict identity checks. Missing or ambiguous page evidence still returns `POST_MISMATCH`.

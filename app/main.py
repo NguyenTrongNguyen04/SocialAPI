@@ -107,7 +107,7 @@ def create_app(
 
     @app.get("/health")
     def health():
-        return {"ok": True}
+        return {"ok": True, "release": "2026.12.24.1"}
 
     @app.get("/health/ready")
     @app.get("/ready")
